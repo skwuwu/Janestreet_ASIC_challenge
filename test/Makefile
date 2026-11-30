@@ -6,13 +6,16 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = project.v
+PROJECT_SOURCES = project.v imem.v sram_bb.v
+SRAM_MODELS = $(PWD)/ihp_sram/RM_IHPSG13_1P_core_behavioral_bm_bist.v \
+              $(PWD)/ihp_sram/RM_IHPSG13_1P_256x64_c2_bm_bist.v
 
 ifneq ($(GATES),yes)
 
 # RTL simulation:
 SIM_BUILD				= sim_build/rtl
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
+COMPILE_ARGS    += -DSIM -DFUNCTIONAL
 
 else
 
@@ -34,6 +37,9 @@ VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL
 VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
 
 endif
+
+# IHP SRAM behavioral models (Apache-2.0, IHP-Open-PDK 2bbec755), RTL and GL
+VERILOG_SOURCES += $(SRAM_MODELS)
 
 # Allow sharing configuration between design and testbench via `include`:
 COMPILE_ARGS 		+= -I$(SRC_DIR)

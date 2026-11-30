@@ -18,39 +18,41 @@ project:
   # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
   source_files:
     - "project.v"
+    - "imem.v"
+    - "sram_bb.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "prog_data0"
-  ui[1]: "prog_data1"
-  ui[2]: "prog_data2"
-  ui[3]: "prog_data3"
-  ui[4]: "prog_data4"
-  ui[5]: "prog_data5"
-  ui[6]: "prog_data6"
-  ui[7]: "prog_data7"
+  ui[0]: "SEED0"
+  ui[1]: "SEED1"
+  ui[2]: "SEED2"
+  ui[3]: "SEED3"
+  ui[4]: ""
+  ui[5]: ""
+  ui[6]: ""
+  ui[7]: ""
 
   # Outputs
-  uo[0]: "gpio_out0"
-  uo[1]: "gpio_out1"
-  uo[2]: "gpio_out2"
-  uo[3]: "gpio_out3"
-  uo[4]: "gpio_out4"
-  uo[5]: "gpio_out5"
-  uo[6]: "gpio_out6"
-  uo[7]: "gpio_out7"
+  uo[0]: "BIST_DONE"
+  uo[1]: "BIST_PASS"
+  uo[2]: "BIST_FAIL"
+  uo[3]: "FOLD0"
+  uo[4]: "FOLD1"
+  uo[5]: "FOLD2"
+  uo[6]: "FOLD3"
+  uo[7]: "FOLD4"
 
   # Bidirectional pins
-  uio[0]: "gpio_bio0"
-  uio[1]: "gpio_bio1"
-  uio[2]: "gpio_bio2"
-  uio[3]: "gpio_bio3"
-  uio[4]: "gpio_bio4"
-  uio[5]: "gpio_bio5"
-  uio[6]: "gpio_bio6"
-  uio[7]: "gpio_bio7"
+  uio[0]: ""
+  uio[1]: ""
+  uio[2]: ""
+  uio[3]: ""
+  uio[4]: ""
+  uio[5]: ""
+  uio[6]: ""
+  uio[7]: ""
 
 # Do not change!
 yaml_version: 6
