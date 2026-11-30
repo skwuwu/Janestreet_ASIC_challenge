@@ -539,10 +539,14 @@ CPHA = 0:
 ```
 idle:   MISO.oe=0, TRAP on                  ; released; CS rise anywhere lands here
         CLR ISR                             ; drop a partial word from an aborted frame
-        WAIT !CS, MISO.oe=1, MISO.out=S, SHO  ; selected: first bit before leading edge
-lead:   WAIT edge(SCK), SHI MOSI            ; leading edge: sample
-        WAIT edge(SCK), MISO.out=S, SHO -> lead ; trailing edge: next bit
+        WAIT !CS, MISO.oe=1, MISO.out=S     ; selected: first bit before leading edge
+lead:   WAIT edge(SCK), SHX MOSI            ; leading edge: sample MOSI, retire the MISO bit
+        WAIT edge(SCK), MISO.out=S -> lead  ; trailing edge: present the next bit
 ```
+
+The MISO bit is retired on the leading edge, when the controller samples it, not
+on the trailing edge. Otherwise the final trailing edge of a frame would already
+consume bit 7 of the next byte, and the next frame would start at bit 6.
 
 CPHA = 1:
 
@@ -562,7 +566,9 @@ one more row does `CLR OSR`.
 
 Pins: SDA and SCL on `uio`, open-drain. Config: MSB first, `out_bits=11`, fill=1,
 no autopull; `in_bits=9`, autopush. `R0` = half of tLOW - 1, `R1` = tHIGH - 1.
-At 400 kHz: `R0=39`, `R1=63`. At 100 kHz: `R0=149`, `R1=269`.
+At 400 kHz: `R0=39`, `R1=66`. At 100 kHz: `R0=149`, `R1=297`. The SCL period is
+`2(R0+1) + (R1+1) + ~3` cycles of synchronizer delay plus the bus rise time, so
+`R1` is sized for <= 400 kHz and <= 100 kHz even on an ideal bus.
 
 The host sends one command word per bus action:
 

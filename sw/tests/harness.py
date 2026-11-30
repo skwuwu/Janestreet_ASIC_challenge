@@ -1,0 +1,534 @@
+"""Board-level harness: nets, open-drain resolution and behavioral peers."""
+
+import os
+
+from sw.asm.asm import assemble_file
+from sw.asm.model import System
+
+PROGRAMS = os.path.join(os.path.dirname(__file__), "..", "..", "programs")
+PINS = [f"ui{i}" for i in range(8)] + [f"uo{i}" for i in range(8)] + [f"uio{i}" for i in range(8)]
+
+
+def program(name, **defines):
+    return assemble_file(os.path.join(PROGRAMS, name), defines)
+
+
+class Board:
+    """Resolves wires each cycle, steps the chip, then lets peers react.
+
+    Per cycle: resolve nets from chip outputs and peer drives, clock the chip
+    with the resolved levels, then call every peer's tick() so it can look at
+    the same levels and change its drives for the next cycle.
+    """
+
+    def __init__(self, programs, open_drain=(), rise=0):
+        self.sys = System(programs)
+        self.peers = []
+        self.od = set(open_drain)
+        self.rise = rise
+        self.drive = {}
+        self.level = {p: (1 if p in self.od else 0) for p in PINS}
+        self._released = {p: 0 for p in self.od}
+        self.t = 0
+        self.traces = {}
+
+    def add(self, peer):
+        peer.board = self
+        self.peers.append(peer)
+        return peer
+
+    def record(self, *names):
+        for n in names:
+            self.traces[n] = []
+
+    def resolve(self):
+        s = self.sys
+        uo = s.uo_out()
+        uio_out, uio_oe = s.uio()
+        for i in range(8):
+            self.level[f"uo{i}"] = (uo >> i) & 1
+            d = self.drive.get(f"ui{i}")
+            if d is not None:
+                self.level[f"ui{i}"] = d
+        for i in range(8):
+            name = f"uio{i}"
+            chip = ((uio_out >> i) & 1) if (uio_oe >> i) & 1 else None
+            peer = self.drive.get(name)
+            if name in self.od:
+                if chip == 1:
+                    raise AssertionError(f"t={self.t}: chip drives {name} high on an open-drain bus")
+                low = chip == 0 or peer == 0
+                if low:
+                    self.level[name] = 0
+                    self._released[name] = 0
+                else:
+                    self._released[name] += 1
+                    if self._released[name] > self.rise:
+                        self.level[name] = 1
+            else:
+                if chip is not None and peer is not None and chip != peer:
+                    raise AssertionError(f"t={self.t}: contention on {name}")
+                v = chip if chip is not None else peer
+                if v is not None:
+                    self.level[name] = v
+
+    def cycle(self):
+        self.resolve()
+        s = self.sys
+        s.ui_in = sum(self.level[f"ui{i}"] << i for i in range(8))
+        s.uio_in = sum(self.level[f"uio{i}"] << i for i in range(8))
+        s.step()
+        for p in self.peers:
+            p.tick()
+        for n, tr in self.traces.items():
+            tr.append(self.level[n])
+        self.t += 1
+
+    def run(self, cycles=None, until=None, limit=2_000_000):
+        if cycles is not None:
+            for _ in range(cycles):
+                self.cycle()
+            return
+        for _ in range(limit):
+            if until():
+                return
+            self.cycle()
+        raise AssertionError("simulation limit reached")
+
+
+class GenPeer:
+    """Peer written as a generator: `yield n` waits n cycles, `yield cond` waits for cond()."""
+
+    def __init__(self):
+        self.board = None
+        self.gen = None
+        self.wait = 0
+        self.cond = None
+        self.done = False
+
+    def lv(self, name):
+        return self.board.level[name]
+
+    def set(self, name, value):
+        self.board.drive[name] = value
+
+    def tick(self):
+        if self.done:
+            return
+        if self.gen is None:
+            self.gen = self.proc()
+        if self.wait > 0:
+            self.wait -= 1
+            if self.wait > 0:
+                return
+        if self.cond is not None:
+            if not self.cond():
+                return
+            self.cond = None
+        while True:
+            try:
+                y = next(self.gen)
+            except StopIteration:
+                self.done = True
+                return
+            if callable(y):
+                if y():
+                    continue
+                self.cond = y
+                return
+            if y > 0:
+                self.wait = y
+                return
+
+
+# ---------------------------------------------------------------- UART
+
+
+class UartSource(GenPeer):
+    """Drives a UART line. frames: list of byte or ('raw', [(level, bits), ...])."""
+
+    def __init__(self, pin, cycles_per_bit, frames, lead=50, gap_bits=1.0):
+        super().__init__()
+        self.pin, self.cpb, self.frames, self.lead, self.gap = pin, cycles_per_bit, frames, lead, gap_bits
+
+    def proc(self):
+        self.set(self.pin, 1)
+        yield self.lead
+        t = 0.0
+        emitted = 0
+
+        def hold(level, bits):
+            nonlocal t, emitted
+            self.set(self.pin, level)
+            t += bits * self.cpb
+            n = int(round(t)) - emitted
+            emitted += n
+            return n
+
+        for fr in self.frames:
+            if isinstance(fr, tuple):
+                for level, bits in fr[1]:
+                    yield hold(level, bits)
+                continue
+            yield hold(0, 1)
+            for i in range(8):
+                yield hold((fr >> i) & 1, 1)
+            yield hold(1, 1 + self.gap)
+        self.set(self.pin, 1)
+
+
+def uart_decode(trace, cpb):
+    """Decode 8N1 frames from a per-cycle trace. Returns [(byte, stop_ok, start)]."""
+    out = []
+    t = 1
+    n = len(trace)
+    while t < n:
+        if trace[t - 1] == 1 and trace[t] == 0:
+            start = t
+            centers = [start + int((k + 0.5) * cpb) for k in range(10)]
+            if centers[-1] >= n:
+                break
+            if trace[centers[0]] != 0:
+                t += 1
+                continue
+            byte = sum(trace[centers[1 + i]] << i for i in range(8))
+            out.append((byte, trace[centers[9]] == 1, start))
+            t = centers[9]
+            while t < n and trace[t] == 0:
+                t += 1
+        t += 1
+    return out
+
+
+def edges(trace):
+    return [i for i in range(1, len(trace)) if trace[i] != trace[i - 1]]
+
+
+def runs(trace, start=0, end=None):
+    """(level, length) runs between edges, excluding the open first and last run."""
+    e = [i for i in edges(trace) if start <= i <= (end if end is not None else len(trace))]
+    return [(trace[a], b - a) for a, b in zip(e, e[1:])]
+
+
+# ---------------------------------------------------------------- SPI
+
+
+class SpiTargetPeer:
+    """Behavioral SPI target for testing the chip as controller."""
+
+    def __init__(self, mode, tx, sck="uo0", mosi="uo1", cs="uo2", miso="ui0"):
+        self.cpol, self.cpha = mode >> 1, mode & 1
+        self.tx = list(tx)
+        self.pins = (sck, mosi, cs, miso)
+        self.rx = []
+        self.frames = []
+        self.prev = None
+        self.board = None
+        self.sck_idle_violations = 0
+        self.frame = None
+
+    def _drive_next(self):
+        sck, mosi, cs, miso = self.pins
+        if self.oi == 8:
+            self.cur = self.tx.pop(0) if self.tx else 0xFF
+            self.oi = 0
+        self.board.drive[miso] = (self.cur >> (7 - self.oi)) & 1
+        self.oi += 1
+
+    def tick(self):
+        sck, mosi, cs, miso = self.pins
+        lv = self.board.level
+        now = (lv[sck], lv[cs])
+        if self.prev is None:
+            self.prev = now
+            return
+        psck, pcs = self.prev
+        self.prev = now
+        if pcs == 1 and lv[cs] == 0:
+            if lv[sck] != self.cpol:
+                self.sck_idle_violations += 1
+            self.oi, self.ii, self.sh = 8, 0, 0
+            self.frame = []
+            if self.cpha == 0:
+                self._drive_next()
+        elif pcs == 0 and lv[cs] == 1:
+            if self.frame is not None:
+                self.frames.append(self.frame)
+            self.frame = None
+            self.board.drive[miso] = 0
+        elif lv[cs] == 0 and psck != lv[sck]:
+            leading = psck == self.cpol
+            sample = leading if self.cpha == 0 else not leading
+            if sample:
+                self.sh = (self.sh << 1) | lv[mosi]
+                self.ii += 1
+                if self.ii == 8:
+                    self.rx.append(self.sh)
+                    self.frame.append(self.sh)
+                    self.ii, self.sh = 0, 0
+            else:
+                self._drive_next()
+
+
+class SpiControllerPeer(GenPeer):
+    """Behavioral SPI controller for testing the chip as target."""
+
+    def __init__(self, mode, frames, half, sck="ui0", mosi="ui1", cs="ui2", miso="uio0",
+                 lead=30, gap=20, abort_after_bits=None):
+        super().__init__()
+        self.cpol, self.cpha = mode >> 1, mode & 1
+        self.frames, self.half, self.lead, self.gap = frames, half, lead, gap
+        self.pins = (sck, mosi, cs, miso)
+        self.abort = abort_after_bits
+        self.rx = []
+
+    def proc(self):
+        sck, mosi, cs, miso = self.pins
+        self.set(cs, 1)
+        self.set(sck, self.cpol)
+        self.set(mosi, 0)
+        yield self.lead
+        for fi, frame in enumerate(self.frames):
+            bits = [(b >> (7 - i)) & 1 for b in frame for i in range(8)]
+            limit = self.abort[fi] if self.abort and self.abort[fi] is not None else len(bits)
+            got = []
+            self.set(cs, 0)
+            if self.cpha == 0:
+                self.set(mosi, bits[0])
+            yield self.half
+            for i in range(limit):
+                self.set(sck, 1 - self.cpol)
+                if self.cpha == 0:
+                    got.append(self.lv(miso))
+                else:
+                    self.set(mosi, bits[i])
+                yield self.half
+                self.set(sck, self.cpol)
+                if self.cpha == 0:
+                    if i + 1 < len(bits):
+                        self.set(mosi, bits[i + 1])
+                else:
+                    got.append(self.lv(miso))
+                yield self.half
+            self.set(cs, 1)
+            self.rx.append([sum(got[k * 8 + j] << (7 - j) for j in range(8)) for k in range(len(got) // 8)])
+            yield self.gap
+
+
+# ---------------------------------------------------------------- I2C
+
+
+class I2cTargetPeer:
+    """Behavioral I2C target (address match, ACK, reads, clock stretching)."""
+
+    def __init__(self, addr, read_data=(), stretch=0, sda="uio0", scl="uio1"):
+        self.addr = addr
+        self.read_data = list(read_data)
+        self.stretch = stretch
+        self.sda, self.scl = sda, scl
+        self.written = []
+        self.events = []
+        self.master_acks = []
+        self.state = "idle"
+        self.prev = None
+        self.board = None
+        self.hold = 0
+
+    def _sda(self, v):
+        self.board.drive[self.sda] = None if v else 0
+
+    def tick(self):
+        lv = self.board.level
+        sda, scl = lv[self.sda], lv[self.scl]
+        if self.hold:
+            self.hold -= 1
+            if self.hold == 0:
+                self.board.drive[self.scl] = None
+        if self.prev is None:
+            self.prev = (sda, scl)
+            return
+        psda, pscl = self.prev
+        self.prev = (sda, scl)
+        if scl and pscl and psda != sda:
+            self.events.append("start" if sda == 0 else "stop")
+            self._sda(1)
+            if sda == 0:
+                self.state, self.n, self.sh = "addr", 0, 0
+            else:
+                self.state = "idle"
+            return
+        if self.state == "idle":
+            return
+        rising = scl and not pscl
+        falling = pscl and not scl
+        if self.state in ("addr", "wdata"):
+            if rising:
+                self.sh = (self.sh << 1) | sda
+                self.n += 1
+            elif falling and self.n == 8:
+                if self.state == "addr":
+                    match = (self.sh >> 1) == self.addr
+                    self.events.append(("addr", self.sh, match))
+                    if not match:
+                        self.state = "idle"
+                        return
+                    self.rw = self.sh & 1
+                else:
+                    self.written.append(self.sh)
+                self._sda(0)
+                self.state = "ack"
+        elif self.state == "ack":
+            if falling:
+                if self.stretch:
+                    self.board.drive[self.scl] = 0
+                    self.hold = self.stretch
+                if self.rw:
+                    self.cur = self.read_data.pop(0) if self.read_data else 0xFF
+                    self.n = 0
+                    self._sda((self.cur >> 7) & 1)
+                    self.n = 1
+                    self.state = "rdata"
+                else:
+                    self._sda(1)
+                    self.state, self.n, self.sh = "wdata", 0, 0
+        elif self.state == "rdata":
+            if falling:
+                if self.n == 8:
+                    self._sda(1)
+                    self.state = "mack"
+                else:
+                    self._sda((self.cur >> (7 - self.n)) & 1)
+                    self.n += 1
+        elif self.state == "mack":
+            if rising:
+                self.master_acks.append(sda)
+                self.nack = sda
+            elif falling:
+                if self.nack:
+                    self.state = "idle"
+                else:
+                    self.cur = self.read_data.pop(0) if self.read_data else 0xFF
+                    self._sda((self.cur >> 7) & 1)
+                    self.n = 1
+                    self.state = "rdata"
+
+
+class I2cControllerPeer(GenPeer):
+    """Behavioral I2C controller. ops: ('start',), ('stop',), ('write', b),
+    ('read', ack), ('bits', [b...]) for a partial byte."""
+
+    def __init__(self, ops, tlow, thigh, thd=0, tsu_sta=None, thd_sta=None, tsu_sto=None,
+                 tbuf=None, sda="uio0", scl="uio1", lead=40):
+        super().__init__()
+        self.ops = ops
+        self.tlow, self.thigh, self.thd = tlow, thigh, thd
+        self.tsu_sta = tsu_sta or thigh
+        self.thd_sta = thd_sta or thigh
+        self.tsu_sto = tsu_sto or thigh
+        self.tbuf = tbuf or tlow
+        self.sda, self.scl, self.lead = sda, scl, lead
+        self.results = []
+        self.scl_low = False
+
+    def _rel(self, name):
+        self.set(name, None)
+
+    def _low(self, name):
+        self.set(name, 0)
+
+    def clock(self, bit):
+        if self.thd:
+            yield self.thd
+        self._rel(self.sda) if bit else self._low(self.sda)
+        yield max(1, self.tlow - self.thd)
+        self._rel(self.scl)
+        yield lambda: self.lv(self.scl) == 1
+        yield self.thigh
+        got = self.lv(self.sda)
+        self._low(self.scl)
+        return got
+
+    def start(self):
+        if self.scl_low:
+            if self.thd:
+                yield self.thd
+            self._rel(self.sda)
+            yield self.tlow
+            self._rel(self.scl)
+            yield lambda: self.lv(self.scl) == 1
+            yield self.tsu_sta
+        self._low(self.sda)
+        yield self.thd_sta
+        self._low(self.scl)
+        self.scl_low = True
+
+    def stop(self):
+        if self.thd:
+            yield self.thd
+        self._low(self.sda)
+        yield self.tlow
+        self._rel(self.scl)
+        yield lambda: self.lv(self.scl) == 1
+        yield self.tsu_sto
+        self._rel(self.sda)
+        yield self.tbuf
+        self.scl_low = False
+
+    def proc(self):
+        self._rel(self.sda)
+        self._rel(self.scl)
+        yield self.lead
+        for op in self.ops:
+            kind = op[0]
+            if kind == "start":
+                yield from self.start()
+            elif kind == "stop":
+                yield from self.stop()
+            elif kind == "write":
+                for i in range(8):
+                    yield from self.clock((op[1] >> (7 - i)) & 1)
+                ack = yield from self.clock(1)
+                self.results.append(("ack", ack))
+            elif kind == "read":
+                v = 0
+                for _ in range(8):
+                    v = (v << 1) | (yield from self.clock(1))
+                yield from self.clock(op[1])
+                self.results.append(("data", v))
+            elif kind == "bits":
+                for b in op[1]:
+                    yield from self.clock(b)
+            elif kind == "idle":
+                yield op[1]
+
+
+# ---------------------------------------------------------------- host
+
+
+class HostFeeder:
+    """Pushes words into an engine TX FIFO whenever there is room, after `delay` cycles."""
+
+    def __init__(self, engine, words, delay=0):
+        self.e, self.words, self.delay = engine, list(words), delay
+        self.board = None
+
+    def tick(self):
+        if self.delay:
+            self.delay -= 1
+            return
+        if self.words and self.board.sys.push(self.e, self.words[0]):
+            self.words.pop(0)
+
+
+class HostDrain:
+    """Pops an engine RX FIFO every cycle."""
+
+    def __init__(self, engine):
+        self.e = engine
+        self.words = []
+        self.board = None
+
+    def tick(self):
+        w = self.board.sys.pop(self.e)
+        if w is not None:
+            self.words.append(w)
