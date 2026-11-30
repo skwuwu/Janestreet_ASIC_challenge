@@ -154,6 +154,11 @@ module tre_host (
   reg  [15:0] rq_g, rq_e0, rq_e1;
   reg  [1:0]  rq_c;
   reg         rd_pend2;
+  // Functions are evaluated in continuous assignments only: function-local
+  // variables used inside a clocked block become conflicting flops in yosys.
+  wire [15:0] rd_g_w  = rd_glob(addr);
+  wire [15:0] rd_e0_w = rd_eng(1'b0, addr[4:0]);
+  wire [15:0] rd_e1_w = rd_eng(1'b1, addr[4:0]);
   wire [15:0] rd_now = rq_c[0] ? rq_e0 : rq_c[1] ? rq_e1 : rq_g;
 
   always @* begin
@@ -210,9 +215,9 @@ module tre_host (
         if (rd_pend) begin
           rd_pend <= 1'b0;
           rd_pend2 <= 1'b1;
-          rq_g  <= rd_glob(addr);
-          rq_e0 <= rd_eng(1'b0, addr[4:0]);
-          rq_e1 <= rd_eng(1'b1, addr[4:0]);
+          rq_g  <= rd_g_w;
+          rq_e0 <= rd_e0_w;
+          rq_e1 <= rd_e1_w;
           rq_c  <= {addr[7:5] == 3'd2, addr[7:5] == 3'd1};
         end
         if (rd_pend2) begin

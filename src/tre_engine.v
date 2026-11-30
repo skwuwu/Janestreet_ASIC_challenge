@@ -120,10 +120,13 @@ module tre_engine (
   reg [7:0] lv;
   reg [7:0] inp;
   integer v;
-  always @(posedge clk) begin
-    for (v = 0; v < 8; v = v + 1)
-      inp[v] <= rst_n && (pads32[cfg_vpin[9*v +: 5]] ^ cfg_vpin[9*v + 5]);
-  end
+  genvar gv;
+  generate
+    for (gv = 0; gv < 8; gv = gv + 1) begin : g_inp
+      always @(posedge clk)
+        inp[gv] <= rst_n && (pads32[cfg_vpin[9*gv +: 5]] ^ cfg_vpin[9*gv + 5]);
+    end
+  endgenerate
   always @* begin
     for (v = 0; v < 8; v = v + 1) begin
       if (!cfg_vpin[9*v + 8]) lv[v] = 1'b0;
