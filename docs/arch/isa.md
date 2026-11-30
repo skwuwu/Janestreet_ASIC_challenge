@@ -1,7 +1,15 @@
-# Transition-Row Engine — ISA Draft v0.2
+# Transition-Row Engine — ISA Draft v0.3
 
-Status: draft for review. The encoding in sections 5–8 is intended to freeze once
-the golden model and the acceptance programs in section 12 run in simulation.
+Status: the encoding in sections 5–8 is frozen. The golden model
+(`sw/asm/model.py`) runs every acceptance program in section 12 in simulation;
+the pytest suite is in `sw/tests`.
+
+Changes from v0.2:
+
+- Section 8.1 makes explicit eleven corner-case rules the golden model had to
+  decide.
+- Two paper-program bugs found in simulation are fixed: the SPI target CPHA=0
+  bit order across frames (12.4), and the I2C controller `R1` values (12.5).
 
 Changes from v0.1:
 
@@ -359,6 +367,29 @@ output pin.
 **Trap.** Each engine has one trap: a predicate id (usually a LUT slot) and a
 vector. It is armed by `TRAP on` and disarmed when taken or by `TRAP off`. It is
 checked every cycle, including while a row is stalled.
+
+### 8.1 Defined corner cases
+
+The golden model implements these rules, and the RTL must match them.
+
+1. `SHO` on an empty OSR shifts in `fill` only. It does not feed the CRC or the
+   run-length counter.
+2. `SHI` while the ISR is full drops the bit and sets RX overflow, even if
+   autopush fires in the same cycle.
+3. Autopull and an explicit `PULL` in the same cycle pop the TX FIFO once.
+   Autopush and an explicit `PUSH` push once.
+4. If `T=cap` and a datapath op both write `R5` in the same row, the datapath
+   write wins.
+5. Only `MOV` and `CLR` reset the ISR/OSR bit counts. `XOR`, `AND` and `DEC` on
+   ISR/OSR leave the counts unchanged.
+6. `MATCH a, b` requires `a` in `R0`–`R5`; any other value is an encoding error.
+7. A partial `PUSH` in LSB-first mode is right-aligned as `ISR >> (in_bits - ic)`.
+8. `T=half` loads the counter but does not start a stopped timer.
+9. Engine restart clears the FIFOs, so the host must push TX data after starting
+   the engine.
+10. Loopback inputs (select codes 16–23) pass through the same 2-FF synchronizer
+    as pad inputs.
+11. Output inversion applies to `out` only. `uo_out` pins ignore `oe`.
 
 ## 9. IO conditioning and derived limits
 
