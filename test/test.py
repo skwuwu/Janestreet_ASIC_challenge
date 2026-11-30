@@ -8,8 +8,8 @@ import os
 import cocotb
 
 from sw.asm.asm import assemble
-from sw.tests.harness import (PROGRAMS, I2cControllerPeer, I2cTargetPeer, SpiControllerPeer,
-                              SpiTargetPeer, UartSource, program, uart_decode)
+from sw.tests.harness import (PROGRAMS, I2cControllerPeer, I2cTargetPeer, OneWireDevicePeer,
+                              SpiControllerPeer, SpiTargetPeer, UartSource, program, uart_decode)
 from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case, row_coverage
 from sw.asm import isa
 from tre_tb import HostAgent, ebase, make_board, read_regs, words_from, write_regs
@@ -144,6 +144,23 @@ async def test_two_engines_uart_loopback(dut):
     agent.drain(1)
     await b.run(until=lambda: len(agent.drains[1]) == len(DATA), limit=400_000)
     assert agent.drains[1] == [0x100 | d for d in DATA]
+
+
+
+@cocotb.test(skip=GL)
+async def test_onewire(dut):
+    us = 10  # time constants scaled down 6x to keep the simulation short
+    rom = [0x28, 0xA2, 0x5B]
+    b = await make_board(dut, [program("onewire_ctrl.s", US=us)], open_drain=("uio0",), rise=5)
+    await b.load_all()
+    peer = b.add(OneWireDevicePeer(read_data=rom, cmd_bytes=1, us=us))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, [1, 0x33 << 1] + [0xFF << 1] * 3)
+    agent.drain(0)
+    await b.run(until=lambda: len(agent.drains[0]) == 5, limit=400_000)
+    assert agent.drains[0] == [0, 0x33] + rom
+    assert peer.received == [[0x33]] and peer.violations == []
 
 
 FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "3"))

@@ -17,6 +17,7 @@ ROWS = {
     "spi_tgt_cpha1.s": 5,
     "i2c_ctrl.s": 18,
     "i2c_tgt.s": 18,
+    "onewire_ctrl.s": 20,
 }
 
 

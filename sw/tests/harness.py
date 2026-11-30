@@ -502,6 +502,92 @@ class I2cControllerPeer(GenPeer):
                 yield op[1]
 
 
+# ---------------------------------------------------------------- 1-Wire
+
+US = 60  # clock cycles per microsecond at 60 MHz
+
+
+class OneWireDevicePeer:
+    """Behavioral 1-Wire slave on an open-drain line (standard speed).
+
+    Measures each low pulse: >= 480 us minus margin is a reset, answered with a
+    presence pulse 30 us after release lasting 120 us. Otherwise a falling edge
+    starts a slot, sampled 30 us later. After `cmd_bytes` bytes following a
+    reset the device transmits `read_data` LSB first by holding the line low
+    for 30 us on 0 bits. Checks the controller's slot timing against the
+    datasheet limits and records violations.
+    """
+
+    def __init__(self, read_data=(), cmd_bytes=1, pin="uio0", present=True, us=US):
+        self.pin, self.present, self.us = pin, present, us
+        self.read_data, self.cmd_bytes = list(read_data), cmd_bytes
+        self.board = None
+        self.t = 0
+        self.prev = 1
+        self.fall_t = None
+        self.rise_t = -10**9
+        self.hold_until = -1
+        self.pres_start = self.pres_end = -1
+        self.sample_at = None
+        self.bits, self.nbits = 0, 0
+        self.received = []          # bytes written by the controller, per reset
+        self.resets = 0
+        self.tx_bits = []
+        self.violations = []
+
+    def _drive(self, low):
+        self.board.drive[self.pin] = 0 if low else None
+
+    def _start_tx(self):
+        self.tx_bits = [(b >> i) & 1 for b in self.read_data for i in range(8)]
+
+    def tick(self):
+        t, lv = self.t, self.board.level[self.pin]
+        if self.prev == 1 and lv == 0 and not (self.pres_start <= t < self.pres_end + 2):
+            if t - self.rise_t < 1 * self.us:
+                self.violations.append((t, "recovery < 1 us"))
+            self.fall_t = t
+            self.sample_at = t + 30 * self.us
+            self.held = False
+            if self.tx_bits and self.received_since_reset >= self.cmd_bytes:
+                if self.tx_bits.pop(0) == 0:
+                    self.hold_until = t + 30 * self.us
+                    self.held = True
+        if self.prev == 0 and lv == 1 and self.fall_t is not None:
+            low = t - self.fall_t
+            self.rise_t = t
+            if low >= 450 * self.us:
+                self.resets += 1
+                self.received_since_reset = 0
+                self.received.append([])
+                self.bits = self.nbits = 0
+                self.sample_at = None
+                self.tx_bits = []
+                if self.present:
+                    self.pres_start, self.pres_end = t + 30 * self.us, t + 150 * self.us
+            elif not self.held and not 60 * self.us <= low <= 120 * self.us and not 1 * self.us <= low <= 15 * self.us:
+                self.violations.append((t, f"low pulse {low / self.us:.1f} us"))
+            self.fall_t = None
+        if self.sample_at is not None and t == self.sample_at:
+            self.sample_at = None
+            if self.resets:
+                self.bits |= lv << self.nbits
+                self.nbits += 1
+                if self.nbits == 8:
+                    if self.received_since_reset < self.cmd_bytes:
+                        self.received[-1].append(self.bits)
+                    self.received_since_reset += 1
+                    if self.received_since_reset == self.cmd_bytes:
+                        self._start_tx()
+                    self.bits = self.nbits = 0
+        self._drive(t < self.hold_until or self.pres_start <= t < self.pres_end)
+        self.prev = lv
+        self.t += 1
+
+    received_since_reset = 0
+    held = False
+
+
 # ---------------------------------------------------------------- host
 
 
