@@ -81,44 +81,6 @@ module tre_host (
     end
   endgenerate
 
-  // Register reads take two cycles: the global block and each engine block
-  // are muxed into their own registers, then the block is selected.
-  function [15:0] rd_glob(input [7:0] a);
-    reg [7:0] oi;
-    begin
-      oi = a - 8'h08;
-      rd_glob = 16'h0000;
-      if (a == 8'h00) rd_glob = ID;
-      else if (a == 8'h01) rd_glob = {7'd0, imem_err, 6'd0, enabled};
-      else if (a >= 8'h08 && a <= 8'h16) rd_glob = {9'd0, osel[oi[3:0]]};
-    end
-  endfunction
-
-  function [15:0] rd_eng(input e, input [4:0] o);
-    reg [4:0] vi, ri;
-    begin
-      vi = o - 5'h0A;
-      ri = o - 5'h15;
-      rd_eng = 16'h0000;
-      case (o)
-        5'h00: rd_eng = {8'd0, entry[e]};
-        5'h01: rd_eng = {1'b0, enabled[e], fifo_counts[6*e + 3 +: 3], fifo_counts[6*e +: 3], pc[8*e +: 8]};
-        5'h02: rd_eng = {9'd0, flags[7*e +: 7]};
-        5'h03: rd_eng = shiftc[e];
-        5'h04: rd_eng = trapc[e];
-        5'h05: rd_eng = {9'd0, resyncc[e]};
-        5'h06, 5'h07, 5'h08, 5'h09: rd_eng = lutc[{e, o[1:0] - 2'd2}];
-        5'h0A, 5'h0B, 5'h0C, 5'h0D, 5'h0E, 5'h0F, 5'h10, 5'h11:
-          rd_eng = {7'd0, vpinc[{e, vi[2:0]}]};
-        5'h12: rd_eng = {3'd0, crcc[e]};
-        5'h13: rd_eng = polyc[e];
-        5'h14: rd_eng = resc[e];
-        5'h15, 5'h16, 5'h17, 5'h18, 5'h19, 5'h1A: rd_eng = regs[96*e + 16*ri[2:0] +: 16];
-        default: rd_eng = 16'h0000;
-      endcase
-    end
-  endfunction
-
   // ------------------------------------------------------------ SPI
   reg       sck_q;
   reg [2:0] bitcnt;
@@ -151,14 +113,47 @@ module tre_host (
   wire [4:0] w_vi  = w_o - 5'h0A;
   wire [4:0] w_ri  = w_o - 5'h15;
   wire [7:0] w_oi  = addr - 8'h08;
+  wire [1:0] w_li  = w_o[1:0] - 2'd2;
   reg  [15:0] rq_g, rq_e0, rq_e1;
   reg  [1:0]  rq_c;
   reg         rd_pend2;
-  // Functions are evaluated in continuous assignments only: function-local
-  // variables used inside a clocked block become conflicting flops in yosys.
-  wire [15:0] rd_g_w  = rd_glob(addr);
-  wire [15:0] rd_e0_w = rd_eng(1'b0, addr[4:0]);
-  wire [15:0] rd_e1_w = rd_eng(1'b1, addr[4:0]);
+
+  // Register reads take two cycles: the global block and each engine block are
+  // muxed into their own registers (rq_*), then the block is selected. The muxes
+  // are plain always @* blocks, not functions: a function called from a
+  // continuous assignment re-evaluates in simulation only when its arguments
+  // change, not when the module signals it reads do.
+  reg  [15:0] rd_g_w;
+  always @* begin
+    rd_g_w = 16'h0000;
+    if (addr == 8'h00) rd_g_w = ID;
+    else if (addr == 8'h01) rd_g_w = {7'd0, imem_err, 6'd0, enabled};
+    else if (addr >= 8'h08 && addr <= 8'h16) rd_g_w = {9'd0, osel[w_oi[3:0]]};
+  end
+
+  generate
+    for (g = 0; g < 2; g = g + 1) begin : g_rd
+      reg [15:0] v;
+      always @* begin
+        case (w_o)
+          5'h00: v = {8'd0, entry[g]};
+          5'h01: v = {1'b0, enabled[g], fifo_counts[6*g + 3 +: 3], fifo_counts[6*g +: 3], pc[8*g +: 8]};
+          5'h02: v = {9'd0, flags[7*g +: 7]};
+          5'h03: v = shiftc[g];
+          5'h04: v = trapc[g];
+          5'h05: v = {9'd0, resyncc[g]};
+          5'h06, 5'h07, 5'h08, 5'h09: v = lutc[4*g + w_li];
+          5'h0A, 5'h0B, 5'h0C, 5'h0D, 5'h0E, 5'h0F, 5'h10, 5'h11:
+            v = {7'd0, vpinc[8*g + w_vi[2:0]]};
+          5'h12: v = {3'd0, crcc[g]};
+          5'h13: v = polyc[g];
+          5'h14: v = resc[g];
+          5'h15, 5'h16, 5'h17, 5'h18, 5'h19, 5'h1A: v = regs[96*g + 16*w_ri[2:0] +: 16];
+          default: v = 16'h0000;
+        endcase
+      end
+    end
+  endgenerate
   wire [15:0] rd_now = rq_c[0] ? rq_e0 : rq_c[1] ? rq_e1 : rq_g;
 
   always @* begin
@@ -216,8 +211,8 @@ module tre_host (
           rd_pend <= 1'b0;
           rd_pend2 <= 1'b1;
           rq_g  <= rd_g_w;
-          rq_e0 <= rd_e0_w;
-          rq_e1 <= rd_e1_w;
+          rq_e0 <= g_rd[0].v;
+          rq_e1 <= g_rd[1].v;
           rq_c  <= {addr[7:5] == 3'd2, addr[7:5] == 3'd1};
         end
         if (rd_pend2) begin

@@ -10,6 +10,8 @@ import cocotb
 from sw.asm.asm import assemble
 from sw.tests.harness import (PROGRAMS, I2cControllerPeer, I2cTargetPeer, SpiControllerPeer,
                               SpiTargetPeer, UartSource, program, uart_decode)
+from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case, row_coverage
+from sw.asm import isa
 from tre_tb import HostAgent, ebase, make_board, read_regs, words_from, write_regs
 
 GL = os.environ.get("GATES") == "yes"
@@ -142,3 +144,46 @@ async def test_two_engines_uart_loopback(dut):
     agent.drain(1)
     await b.run(until=lambda: len(agent.drains[1]) == len(DATA), limit=400_000)
     assert agent.drains[1] == [0x100 | d for d in DATA]
+
+
+FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "3"))
+FUZZ_SEED0 = int(os.environ.get("FUZZ_SEED0", "1"))
+FUZZ_CYCLES = int(os.environ.get("FUZZ_CYCLES", "4000"))
+
+
+@cocotb.test(skip=GL)
+async def test_fuzz_lockstep(dut):
+    """Random programs, configuration, pad noise and host traffic, compared with
+    the golden model every cycle; final engine state compared over the host."""
+    total = None
+    for seed in range(FUZZ_SEED0, FUZZ_SEED0 + FUZZ_SEEDS):
+        rng, progs = random_case(seed)
+        b = await make_board(dut, progs)
+        await b.load_all()
+        driven = {p for prog in progs for p in prog.config.outputs if p.startswith("uio")}
+        noise = [f"ui{i}" for i in range(8) if f"ui{i}" not in HOST_PINS] + \
+                [f"uio{i}" for i in range(8) if f"uio{i}" not in driven]
+        b.add(PadNoise(rng, noise))
+        visited = [set(), set()]
+
+        def track():
+            for e, eng in enumerate(b.model.engines):
+                if eng.enabled:
+                    visited[e].add(eng.pc)
+        b.on_step = track
+        await b.start()
+        host = b.add(HostChaos(b.host, rng, len(progs), len(progs[0].words)))
+        await b.run(FUZZ_CYCLES)
+        host.stop()
+        await b.run(until=lambda: host.quiet and b.host.idle, limit=100_000)
+        await b.host_do([0x04, 0x00, 0x00])
+        await check_state(b)
+        cov = row_coverage(progs, visited)
+        total = cov if total is None else total + cov
+        dut._log.info(f"seed {seed}: rows visited {[len(v) for v in visited]}, "
+                      f"ops {sorted(k[1] for k in cov if k[0] == 'op')}")
+    ops = sorted(k[1] for k in total if k[0] == "op")
+    preds = sorted({k[1] for k in total if k[0] in ("wait", "br")})
+    dut._log.info(f"coverage over {FUZZ_SEEDS} seeds: {len(ops)}/16 datapath ops, "
+                  f"{len(preds)}/{isa.P_LAST_DEFINED + 1} predicate ids, "
+                  f"timer actions {sorted(k[1] for k in total if k[0] == 'tmr')}")

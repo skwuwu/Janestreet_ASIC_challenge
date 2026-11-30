@@ -181,6 +181,9 @@ class RtlBoard(Board):
         self.programs = programs
         self.top = dut.user_project
         self.lockstep = hasattr(self.top, "u_host") and hasattr(self.top, "u_eng0")
+        self.on_step = None
+        # the model starts fully configured; the chip only after load_all()
+        self.compare = False
         self.host = self.add(SpiHost())
         self.level["ui7"] = 1
         dut._log.info(f"golden-model lockstep: {'on' if self.lockstep else 'off (gate level)'}")
@@ -200,7 +203,7 @@ class RtlBoard(Board):
                                ("enabled", "fetching", "pc", "row", "out", "oe", "osr", "oc", "tx_n"))
             raise AssertionError(f"t={self.t}: X on pads uo={dut.uo_out.value} "
                                  f"uio={dut.uio_out.value}/{dut.uio_oe.value} {dbg}") from None
-        if self.lockstep:
+        if self.lockstep and self.compare:
             m_uo = self.model.uo_out()
             m_out, m_oe = self.model.uio()
             if (s.uo & 0x7F, s.uio_out, s.uio_oe) != (m_uo, m_out, m_oe):
@@ -218,6 +221,8 @@ class RtlBoard(Board):
             self.model.ui_in, self.model.uio_in = ui, uio
             self.model.step()
             self._mirror(ev)
+            if self.on_step:
+                self.on_step()
         for p in self.peers:
             p.tick()
         for n, tr in self.traces.items():
@@ -291,6 +296,7 @@ class RtlBoard(Board):
         for e, p in enumerate(self.programs):
             await self.load(e, p)
         await self.run(settle)
+        self.compare = True
 
     async def start(self, mask=None):
         if mask is None:
