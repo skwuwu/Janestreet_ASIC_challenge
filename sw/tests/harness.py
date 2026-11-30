@@ -719,6 +719,197 @@ class SwdTargetPeer:
         self.state, self.ones, self.zeros = "ready", 0, 0
 
 
+# ---------------------------------------------------------------- CAN
+
+CAN_POLY = 0x4599
+
+
+def can_crc15(bits):
+    crc = 0
+    for b in bits:
+        fb = b ^ ((crc >> 14) & 1)
+        crc = (crc << 1) & 0x7FFF
+        if fb:
+            crc ^= CAN_POLY
+    return crc
+
+
+def can_fields(ident, data=(), rtr=False, dlc=None):
+    """Unstuffed bits from SOF to the end of the CRC sequence (standard frame)."""
+    dlc = len(data) if dlc is None else dlc
+    bits = [0] + [(ident >> i) & 1 for i in range(10, -1, -1)] + [int(rtr), 0, 0]
+    bits += [(dlc >> i) & 1 for i in range(3, -1, -1)]
+    if not rtr:
+        for byte in data:
+            bits += [(byte >> i) & 1 for i in range(7, -1, -1)]
+    crc = can_crc15(bits)
+    return bits + [(crc >> i) & 1 for i in range(14, -1, -1)]
+
+
+def can_stuff(bits):
+    out, run, last = [], 0, None
+    for b in bits:
+        out.append(b)
+        run = run + 1 if b == last else 1
+        last = b
+        if run == 5:
+            out.append(1 - b)
+            run, last = 1, 1 - b
+    return out
+
+
+def can_host_words(ident, data=(), rtr=False):
+    """TX FIFO words for programs/can_node.s: header, then ID..data MSB first."""
+    f = can_fields(ident, data, rtr)[1:-15]
+    words = [len(f) - 12]
+    for i in range(0, len(f), 16):
+        chunk = f[i:i + 16] + [0] * (16 - len(f[i:i + 16]))
+        words.append(sum(b << (15 - j) for j, b in enumerate(chunk)))
+    return words
+
+
+class CanBus:
+    """Wired-AND CAN bus: the chip's TX pad, plus peer nodes, drives the chip's RX
+    pad after `delay` cycles (transceiver loop delay)."""
+
+    def __init__(self, nodes, tx="uo0", rx="ui0", delay=3):
+        self.nodes, self.tx, self.rx = list(nodes), tx, rx
+        self.pipe = [1] * delay
+        self.board = None
+        self.trace = []
+
+    def tick(self):
+        bus = self.board.level[self.tx]
+        for n in self.nodes:
+            bus &= n.tx
+        self.trace.append(bus)
+        self.pipe.append(bus)
+        self.board.drive[self.rx] = self.pipe.pop(0)
+        for n in self.nodes:
+            n.step(bus)
+
+
+class CanNodePeer:
+    """Reference CAN 2.0A node: hard sync on recessive-to-dominant edges, sample
+    at the bit center, destuffing, CRC15 check, ACK, arbitration, bus-idle
+    detection (11 recessive bits). No error frames."""
+
+    def __init__(self, bit, frames=(), ack=True):
+        self.bit, self.ack = bit, ack
+        self.queue = list(frames)       # (ident, data, rtr)
+        self.tx = 1
+        self.cnt = 0
+        self.prev = 1
+        self.idle_bits = 0
+        self.rx = None                  # receive state while a frame is on the bus
+        self.sending = None             # stuffed bits being sent
+        self.received, self.sent, self.lost = [], [], 0
+
+    # -- decode ------------------------------------------------------------
+    def _start_frame(self):
+        self.rx = {"bits": [], "run": 0, "last": None, "stuff_next": False, "phase": "stuffed",
+                   "tail": 0, "need": None}
+
+    def _rx_bit(self, b):
+        r = self.rx
+        if r["phase"] == "stuffed":
+            if r["stuff_next"]:
+                r["stuff_next"], r["run"], r["last"] = False, 1, b
+                return
+            r["bits"].append(b)
+            r["run"] = r["run"] + 1 if b == r["last"] else 1
+            r["last"] = b
+            if r["run"] == 5:
+                r["stuff_next"] = True
+            n = len(r["bits"])
+            if n == 19:
+                rtr, dlc = r["bits"][12], int("".join(map(str, r["bits"][15:19])), 2)
+                r["need"] = 19 + (0 if rtr else 8 * min(dlc, 8)) + 15
+            if r["need"] and n == r["need"]:
+                r["phase"] = "delim_or_stuff"
+            return
+        if r["phase"] == "delim_or_stuff":
+            if r["stuff_next"]:
+                r["stuff_next"] = False
+                return
+            r["phase"] = "ack"
+            return
+        if r["phase"] == "ack":
+            r["ack_bit"] = b
+            r["phase"] = "tail"
+            return
+        r["tail"] += 1
+        if r["tail"] == 8:              # ACK delimiter + EOF
+            self._finish()
+
+    def _finish(self):
+        r, self.rx = self.rx, None
+        bits = r["bits"]
+        ident = int("".join(map(str, bits[1:12])), 2)
+        rtr, dlc = bits[12], int("".join(map(str, bits[15:19])), 2)
+        n = 0 if rtr else min(dlc, 8)
+        data = [int("".join(map(str, bits[19 + 8 * i:27 + 8 * i])), 2) for i in range(n)]
+        if self.sending is not None:
+            self.sent.append((ident, r["ack_bit"] == 0))
+            self.queue.pop(0)
+            self.sending = None
+        else:
+            self.received.append((ident, rtr, data, can_crc15(bits) == 0))
+        self.idle_bits, self.need_idle = 0, 3       # intermission after EOF
+
+    def _ack_slot_now(self):
+        r = self.rx
+        return r is not None and r["phase"] == "ack" and self.sending is None and self.ack \
+            and can_crc15(r["bits"]) == 0
+
+    # -- per cycle -----------------------------------------------------------
+    need_idle = 11
+    integrated = False
+
+    def step(self, bus):
+        fall = self.prev == 1 and bus == 0
+        self.prev = bus
+        if fall and self.sending is None and (self.rx is not None or self.integrated):
+            # transmitters do not resync; a node joins the bus after 11 recessive bits
+            if self.rx is None:
+                self._start_frame()                  # SOF
+            self.cnt = 0
+        else:
+            self.cnt += 1
+            if self.cnt == self.bit:
+                self.cnt = 0
+        if self.cnt == 0:
+            self._boundary()
+        if self.cnt == self.bit // 2:
+            self._sample(bus)
+
+    def _boundary(self):
+        if self.sending is not None:
+            self.tx = self.sending[self.tx_i] if self.tx_i < len(self.sending) else 1
+            self.tx_i += 1
+            return
+        if self.rx is None and self.queue and self.idle_bits >= self.need_idle:
+            ident, data, rtr = self.queue[0]
+            self.sending = can_stuff(can_fields(ident, data, rtr)) + [1]   # + CRC delimiter
+            self.tx_i = 1
+            self.tx = self.sending[0]
+            self._start_frame()
+            return
+        self.tx = 0 if self._ack_slot_now() else 1
+
+    def _sample(self, bus):
+        if self.rx is None:
+            self.idle_bits = self.idle_bits + 1 if bus else 0
+            self.integrated |= self.idle_bits >= 11
+            return
+        r = self.rx
+        if self.sending is not None and self.tx == 1 and bus == 0 and r["phase"] == "stuffed" \
+                and len(r["bits"]) <= 12:
+            self.sending = None                      # lost arbitration: keep receiving
+            self.lost += 1
+        self._rx_bit(bus)
+
+
 # ---------------------------------------------------------------- host
 
 

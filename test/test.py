@@ -8,7 +8,8 @@ import os
 import cocotb
 
 from sw.asm.asm import assemble
-from sw.tests.harness import (PROGRAMS, I2cControllerPeer, I2cTargetPeer, OneWireDevicePeer,
+from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, I2cTargetPeer,
+                              OneWireDevicePeer, can_host_words,
                               SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
                               uart_decode)
 from sw.tests.test_swd import CONNECT, decode_read, request
@@ -180,6 +181,27 @@ async def test_swd(dut):
     assert w[0] == 0b010 and w[1] == 0b001
     assert decode_read(w[2:]) == (0b001, 0xDEADBEEF, 0)
     assert peer.writes == [("ap", 0x4, 0xDEADBEEF)] and peer.errors == []
+
+
+
+@cocotb.test(skip=GL)
+async def test_can(dut):
+    bit = 120   # 500 kbit/s at 60 MHz
+    b = await make_board(dut, [program("can_node.s", BIT=bit)])
+    await b.load_all()
+    await b.start()
+    await b.run(12 * bit)                       # the chip joins the bus first
+    peer = CanNodePeer(bit, frames=[(0x123, [0xA5, 0x00], False)])
+    b.add(CanBus([peer], delay=3))
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    await b.run(until=lambda: peer.sent, limit=400_000)
+    agent.feed(0, can_host_words(0x456, [0xFF, 0x0F]))
+    await b.run(until=lambda: 0x8001 in agent.drains[0], limit=400_000)
+    await b.run(20 * bit)
+    assert peer.sent == [(0x123, True)]
+    assert agent.drains[0] == [0x123 << 1, 2, 0xA5, 0x00, 0x8021, 0x8001]
+    assert peer.received == [(0x456, 0, [0xFF, 0x0F], True)]
 
 
 FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "3"))
