@@ -1,8 +1,18 @@
-# Transition-Row Engine — ISA Draft v0.3
+# Transition-Row Engine — ISA Draft v0.4
 
 Status: the encoding in sections 5–8 is frozen. The golden model
 (`sw/asm/model.py`) runs every acceptance program in section 12 in simulation;
-the pytest suite is in `sw/tests`.
+the pytest suite is in `sw/tests`. The RTL (`src/`) matches the golden model
+cycle by cycle in the cocotb suite (`test/`) and closes 60 MHz timing in all
+three signoff corners (section 10).
+
+Changes from v0.3:
+
+- Section 9 describes the implemented input path: the per-virtual-pin select
+  sits between the two synchronizer stages, so the latency is unchanged.
+- Section 10 adds the signoff results from the Tiny Tapeout flow.
+- Section 11 replaces the register map sketch with the implemented map, and
+  defines host read latency, pop commit and the reset synchronizer.
 
 Changes from v0.2:
 
@@ -395,7 +405,11 @@ The golden model implements these rules, and the RTL must match them.
 
 The input path for each physical pin is a 2-FF synchronizer. Each engine then
 applies, per virtual pin: a 5-bit physical select, invert, a stability filter and
-a previous-value register for edges. The filter has length `N` in {0, 2, 4, 8}:
+a previous-value register for edges. In the RTL the select and invert sit between
+the two synchronizer stages: the first stage is shared per physical pin, and the
+second stage is one register per virtual pin. The latency is the same two cycles
+as a plain 2-FF synchronizer, and the 24:1 select mux is off the execute path.
+Virtual pin configuration is meant to change only while the engine is stopped. The filter has length `N` in {0, 2, 4, 8}:
 the filtered level changes only after the input has been stable for `N` cycles.
 
 Physical input select codes are: 0–7 `ui_in`, 8–15 `uio_in`, 16–23 `uo_out`
@@ -442,15 +456,35 @@ At 60 MHz (16.67 ns), slow corner: 16.67 - 5.46 - 0.5 (clock uncertainty) =
 - trap/branch combination
 - 4:1 next-address mux (hold, `PC+1`, `TGT`, vector)
 
-Estimated at 5–6 ns with routing, which leaves about 5 ns of slack. This is an
-estimate until static timing analysis runs. The next-longest path is the 16-bit
-`DEC` (ripple carry, about 5 ns), still within budget. The 512-row macros are
-1.3 ns slower, which is one reason to stay at 256 rows.
+Estimated at 5–6 ns with routing, which leaves about 5 ns of slack. The
+512-row macros are 1.3 ns slower, which is one reason to stay at 256 rows.
 
-## 11. Host interface (sketch)
+**Signoff results** (two engines, host interface, two SRAM macros; Tiny Tapeout
+CMOS5L flow, LibreLane, 8x4 tiles, 16.66 ns clock):
+
+| Item | Result |
+|---|---|
+| Setup worst slack, slow / typ / fast | +0.96 / +6.70 / +10.11 ns |
+| Hold worst slack | +0.11 ns |
+| Routing DRC, LVS, antenna | 0 errors, match, 0 violations |
+| Standard cells, utilization | 21.1K cells, 28.8 % (placement density target 33 %) |
+
+The critical paths turned out not to be the SRAM fetch path but the
+execute path: quasi-static configuration (shift and LUT configuration) through the
+predicate mux, branch decision and the shared `SIG` register, routed across the
+die. Closing them took three RTL changes (the input path above, a two-stage host
+read mux, a synchronized reset) and four flow settings: resizer repair in all
+three corners, timing-driven placement, post-global-route repair, and a 3.0 ns
+placement-time setup margin. The placement-time timing estimate was 7 ns
+optimistic for the slow corner, and the margin covers that gap. The slow corner
+keeps only 0.96 ns of slack, so every feature added to the datapath needs a new
+signoff run.
+
+## 11. Host interface
 
 SPI mode 0, MSB first, byte-oriented. A transaction starts when `HOST_CSN` goes
-low, followed by a command byte.
+low, followed by a command byte. `HOST_SCK` is specified at <= 5 MHz (half
+period >= 6 clock cycles at 60 MHz).
 
 | Cmd | Payload | Action |
 |---|---|---|
@@ -461,19 +495,52 @@ low, followed by a command byte.
 | `0x20+e` | read 2 bytes per word | Pop from engine `e` RX FIFO |
 | `0x30+e` | addr, then 8 bytes per row | Write engine `e` IMEM, auto-increment; ignored (host error flag) while `e` runs |
 
-The register map follows. It is subject to change in RTL.
+Registers are 16 bits, sent high byte first. Unlisted addresses read as 0 and
+ignore writes.
 
-| Address | Register |
-|---|---|
-| `0x00` | ID / version |
-| `0x01` | Global status (running mask, IRQ) |
-| `0x02` | IRQ mask |
-| `0x08`–`0x16` | Output crossbar, one per physical output pin |
-| `0x20 + 0x20*e` | Engine `e`: entry, status (PC, FIFO levels, flags), shift config, trap, `C0`–`C3`, virtual pin config, CRC width/poly/residue, resync, run-length, `R0`–`R5` |
+| Address | Register | Fields |
+|---|---|---|
+| `0x00` | ID | `0x5452` |
+| `0x01` | Global status | `[1:0]` running mask, `[8]` IMEM write error (sticky) |
+| `0x08`–`0x16` | Output crossbar, physical pins `uo0`–`uo6`, `uio0`–`uio7` | `[0]` enable, `[1]` invert, `[3:2]` engine, `[6:4]` virtual pin |
+| `E+0x00` | Entry row | `[7:0]` |
+| `E+0x01` | Engine status (read only) | `[7:0]` PC, `[10:8]` TX FIFO level, `[13:11]` RX FIFO level, `[14]` running |
+| `E+0x02` | Flags, write 1 to clear | `[3:0]` `F0`–`F3`, `[4]` TX underflow, `[5]` RX overflow, `[6]` host push to a full TX FIFO |
+| `E+0x03` | Shift config | `[4:0]` out bits, `[5]` OSR MSB first, `[6]` fill, `[7]` autopull, `[12:8]` in bits, `[13]` ISR MSB first, `[14]` autopush |
+| `E+0x04` | Trap | `[5:0]` predicate, `[6]` enable, `[15:8]` vector row |
+| `E+0x05` | Resync | `[5:0]` predicate, `[6]` enable |
+| `E+0x06`–`0x09` | Condition LUTs `C0`–`C3` | `[5:0]` predicate A, `[11:6]` predicate B, `[15:12]` truth table |
+| `E+0x0A`–`0x11` | Virtual pins 0–7 | `[4:0]` physical select, `[5]` invert, `[7:6]` filter (0, 2, 4, 8 cycles), `[8]` enable |
+| `E+0x12` | CRC / run-length config | `[4:0]` CRC width (1–16), `[6:5]` CRC source (0 in, 1 out, 2 both), `[7]` run-length stream (0 in, 1 out), `[8]` run-length mode (0 ones, 1 equal bits), `[12:9]` run-length threshold (1–8) |
+| `E+0x13` | CRC polynomial | |
+| `E+0x14` | CRC residue | |
+| `E+0x15`–`0x1A` | `R0`–`R5` | Read returns the live register |
 
-On `rst_n`, all engines stop and all configuration resets. IMEM is not reset, and
-engines cannot run until the host loads them. A full reload is 2 x 256 rows x
-8 bytes = 4 KB, about 7 ms at 5 MHz.
+`E = 0x20 + 0x20*e`. Configuration registers are meant to change only while the
+engine is stopped; `R0`–`R5` may be written at any time.
+
+Semantics the RTL defines:
+
+- **Run and restart.** `0x04` with a run bit set and its restart bit clear
+  resumes the engine where it stopped. Restart without run resets the engine
+  stopped, so the host can preload the TX FIFO before starting it.
+- **Reads.** A received byte is processed one cycle after its last SCK edge, and
+  a register read takes two more cycles (block muxes, then block select). The
+  first MISO bit of a 16-bit word is therefore valid about 7 cycles after the
+  last SCK rise of the address byte, within the 12-cycle low phase at 5 MHz.
+- **Pop.** `0x20+e` peeks the RX FIFO head when the command byte arrives and
+  removes the word only after its low byte has been clocked out. A transaction
+  that ends early leaves the word in the FIFO. An empty FIFO reads as 0 and
+  removes nothing.
+- **Push.** A push into a full TX FIFO is dropped and sets the flag at bit 6.
+- **IMEM writes** to a running engine are dropped and set the IMEM write error
+  bit.
+
+`rst_n` passes through a 2-FF synchronizer, so the internal reset starts and ends
+two cycles after the pin. On reset, all engines stop and all configuration
+resets. IMEM is not reset, and engines cannot run until the host loads them. A
+full reload is 2 x 256 rows x 8 bytes = 4 KB, about 7 ms at 5 MHz. The IRQ
+output is not implemented yet.
 
 ## 12. Acceptance programs
 
