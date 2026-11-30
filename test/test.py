@@ -1,40 +1,144 @@
-# SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
+"""Chip-level tests. In RTL simulation the golden model runs in lockstep and
+every cycle's pad outputs must match it; at gate level only the end-to-end
+protocol results are checked."""
+
+import os
 
 import cocotb
-from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+
+from sw.asm.asm import assemble
+from sw.tests.harness import (PROGRAMS, I2cControllerPeer, I2cTargetPeer, SpiControllerPeer,
+                              SpiTargetPeer, UartSource, program, uart_decode)
+from tre_tb import HostAgent, ebase, make_board, read_regs, words_from, write_regs
+
+GL = os.environ.get("GATES") == "yes"
+DATA = [0x55, 0xA3, 0x00, 0xFF]
 
 
 @cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
+async def test_host_registers(dut):
+    b = await make_board(dut, [program("uart_tx.s")])
+    rx = await b.host_do(read_regs(0x00, 1))
+    assert words_from(rx, 2) == [0x5452]
+    vals = [0x1234, 0x0F0F, 0xA55A]
+    await b.host_do(write_regs(ebase(1) + 0x13, vals))
+    rx = await b.host_do(read_regs(ebase(1) + 0x13, 3))
+    assert words_from(rx, 2) == vals
+    await b.host_do(write_regs(0x08, [0x35]))
+    rx = await b.host_do(read_regs(0x08, 1))
+    assert words_from(rx, 2) == [0x35]
 
-    # Set the clock period to 10 us (100 KHz)
-    clock = Clock(dut.clk, 10, unit="us")
-    cocotb.start_soon(clock.start())
 
-    # Reset
-    dut._log.info("Reset")
-    dut.ena.value = 1
-    dut.ui_in.value = 0
-    dut.uio_in.value = 0
-    dut.rst_n.value = 0
-    await ClockCycles(dut.clk, 10)
-    dut.rst_n.value = 1
+@cocotb.test()
+async def test_uart_tx(dut):
+    b = await make_board(dut, [program("uart_tx.s", BIT_DIV=19)])
+    await b.load_all()
+    await b.start()
+    b.record("uo0")
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, DATA)
+    await b.run(until=lambda: not agent.pending, limit=200_000)
+    await b.run(20 * 11 * 3)
+    frames = uart_decode(b.traces["uo0"], 20)
+    assert [f[0] for f in frames] == DATA and all(f[1] for f in frames)
 
-    dut._log.info("Test project behavior")
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
+@cocotb.test(skip=GL)
+async def test_uart_rx(dut):
+    b = await make_board(dut, [program("uart_rx.s", BIT_DIV=39)])
+    await b.load_all()
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    src = b.add(UartSource("ui0", 40, DATA + [("raw", [(0, 1)] + [(0, 1)] * 8 + [(0, 1), (1, 3)])]))
+    await b.run(until=lambda: src.done, limit=200_000)
+    await b.run(1500)
+    assert agent.drains[0] == [0x100 | d for d in DATA] + [0x000]
 
-    # Wait for one clock cycle to see the output values
-    await ClockCycles(dut.clk, 1)
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
+@cocotb.test(skip=GL)
+async def test_spi_controller_modes(dut):
+    tx, peer_tx = [0xA5, 0x3C, 0x7E], [0xC3, 0x5A, 0x81]
+    for mode in range(4):
+        b = await make_board(dut, [program(f"spi_ctrl_cpha{mode & 1}.s", CPOL=mode >> 1, HALF_DIV=5)])
+        await b.load_all()
+        peer = b.add(SpiTargetPeer(mode, peer_tx))
+        # restart stopped, preload the TX FIFO, then run: one frame for all bytes
+        await b.host_do([0x04, 0x00, 0x01])
+        await b.host_do([0x10] + [v for w in tx for v in (0, w)])
+        await b.host_do([0x04, 0x01, 0x00])
+        agent = b.add(HostAgent(b.host))
+        agent.drain(0)
+        await b.run(until=lambda: len(agent.drains[0]) == len(tx), limit=200_000)
+        assert peer.frames == [tx], (mode, peer.frames)
+        assert agent.drains[0] == peer_tx, (mode, agent.drains[0])
+        assert peer.sck_idle_violations == 0
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+
+@cocotb.test(skip=GL)
+async def test_spi_target_modes(dut):
+    for mode in (0, 3):
+        b = await make_board(dut, [program(f"spi_tgt_cpha{mode & 1}.s")])
+        await b.load_all()
+        await b.start()
+        await b.host_do([0x10] + [0x00, 0xC3, 0x00, 0x5A])
+        agent = b.add(HostAgent(b.host))
+        agent.drain(0)
+        peer = b.add(SpiControllerPeer(mode, [[0xA5, 0x3C]], 8))
+        await b.run(until=lambda: peer.done, limit=200_000)
+        await b.run(until=lambda: len(agent.drains[0]) == 2, limit=50_000)
+        assert agent.drains[0] == [0xA5, 0x3C]
+        assert peer.rx == [[0xC3, 0x5A]]
+
+
+START, STOP = 1 << 10, 1 << 9
+
+
+@cocotb.test(skip=GL)
+async def test_i2c_controller(dut):
+    b = await make_board(dut, [program("i2c_ctrl.s")], open_drain=("uio0", "uio1"), rise=3)
+    await b.load_all()
+    peer = b.add(I2cTargetPeer(0x50, read_data=[0x9C]))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    cmds = [START | (0xA0 << 1) | 1, (0x12 << 1) | 1, START | (0xA1 << 1) | 1, (0xFF << 1) | 1, STOP]
+    agent.feed(0, cmds)
+    agent.drain(0)
+    await b.run(until=lambda: len(agent.drains[0]) == 4, limit=400_000)
+    await b.run(800)
+    assert agent.drains[0] == [0xA0 << 1, 0x12 << 1, 0xA1 << 1, (0x9C << 1) | 1]
+    assert peer.written == [0x12]
+    assert peer.events[-1] == "stop"
+
+
+@cocotb.test(skip=GL)
+async def test_i2c_target(dut):
+    b = await make_board(dut, [program("i2c_tgt.s")], open_drain=("uio0", "uio1"), rise=3)
+    await b.load_all()
+    await b.start()
+    await b.host_do([0x10, 0x00, 0x77])
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    ops = [("start",), ("write", 0x90), ("write", 0x55), ("stop",),
+           ("start",), ("write", 0x42 << 1), ("write", 0x3C), ("bits", [1, 0]),
+           ("start",), ("write", (0x42 << 1) | 1), ("read", 1), ("stop",)]
+    peer = b.add(I2cControllerPeer(ops, tlow=80, thigh=70))
+    await b.run(until=lambda: peer.done, limit=400_000)
+    await b.run(until=lambda: len(agent.drains[0]) == 3, limit=50_000)
+    assert peer.results == [("ack", 1), ("ack", 1), ("ack", 0), ("ack", 0), ("ack", 0), ("data", 0x77)]
+    assert agent.drains[0] == [0x42 << 1, 0x3C, (0x42 << 1) | 1]
+
+
+@cocotb.test(skip=GL)
+async def test_two_engines_uart_loopback(dut):
+    with open(f"{PROGRAMS}/uart_rx.s") as fh:
+        rx_src = fh.read().replace(".pin RX 0 ui0", ".pin RX 0 uo0 in")
+    b = await make_board(dut, [program("uart_tx.s", BIT_DIV=29), assemble(rx_src, {"BIT_DIV": 29})])
+    await b.load_all()
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, DATA)
+    agent.drain(1)
+    await b.run(until=lambda: len(agent.drains[1]) == len(DATA), limit=400_000)
+    assert agent.drains[1] == [0x100 | d for d in DATA]
