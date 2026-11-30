@@ -113,13 +113,19 @@ module tre_engine (
   wire        rxf_full = (rx_n == 3'd4);
 
   // ------------------------------------------------------------ inputs
+  // `pads` is the first synchronizer stage; the per-vpin select and invert
+  // sit between the two stages, so `inp` has the same two-cycle latency as a
+  // plain 2-FF synchronizer but the 24:1 mux is off the execute path.
   wire [31:0] pads32 = {8'd0, pads};
   reg [7:0] lv;
   reg [7:0] inp;
   integer v;
+  always @(posedge clk) begin
+    for (v = 0; v < 8; v = v + 1)
+      inp[v] <= rst_n && (pads32[cfg_vpin[9*v +: 5]] ^ cfg_vpin[9*v + 5]);
+  end
   always @* begin
     for (v = 0; v < 8; v = v + 1) begin
-      inp[v] = pads32[cfg_vpin[9*v +: 5]] ^ cfg_vpin[9*v + 5];
       if (!cfg_vpin[9*v + 8]) lv[v] = 1'b0;
       else if (cfg_vpin[9*v + 6 +: 2] != 2'd0) lv[v] = filt[v];
       else lv[v] = inp[v];

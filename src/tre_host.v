@@ -81,38 +81,41 @@ module tre_host (
     end
   endgenerate
 
-  function [15:0] rdata(input [7:0] a);
-    reg e;
-    reg [4:0] o, vi, ri;
+  // Register reads take two cycles: the global block and each engine block
+  // are muxed into their own registers, then the block is selected.
+  function [15:0] rd_glob(input [7:0] a);
     reg [7:0] oi;
     begin
-      e = a[6];
-      o = a[4:0];
+      oi = a - 8'h08;
+      rd_glob = 16'h0000;
+      if (a == 8'h00) rd_glob = ID;
+      else if (a == 8'h01) rd_glob = {7'd0, imem_err, 6'd0, enabled};
+      else if (a >= 8'h08 && a <= 8'h16) rd_glob = {9'd0, osel[oi[3:0]]};
+    end
+  endfunction
+
+  function [15:0] rd_eng(input e, input [4:0] o);
+    reg [4:0] vi, ri;
+    begin
       vi = o - 5'h0A;
       ri = o - 5'h15;
-      oi = a - 8'h08;
-      rdata = 16'h0000;
-      if (a == 8'h00) rdata = ID;
-      else if (a == 8'h01) rdata = {7'd0, imem_err, 6'd0, enabled};
-      else if (a >= 8'h08 && a <= 8'h16) rdata = {9'd0, osel[oi[3:0]]};
-      else if (a[7:5] == 3'd1 || a[7:5] == 3'd2) begin
-        case (o)
-          5'h00: rdata = {8'd0, entry[e]};
-          5'h01: rdata = {1'b0, enabled[e], fifo_counts[6*e + 3 +: 3], fifo_counts[6*e +: 3], pc[8*e +: 8]};
-          5'h02: rdata = {9'd0, flags[7*e +: 7]};
-          5'h03: rdata = shiftc[e];
-          5'h04: rdata = trapc[e];
-          5'h05: rdata = {9'd0, resyncc[e]};
-          5'h06, 5'h07, 5'h08, 5'h09: rdata = lutc[{e, o[1:0] - 2'd2}];
-          5'h0A, 5'h0B, 5'h0C, 5'h0D, 5'h0E, 5'h0F, 5'h10, 5'h11:
-            rdata = {7'd0, vpinc[{e, vi[2:0]}]};
-          5'h12: rdata = {3'd0, crcc[e]};
-          5'h13: rdata = polyc[e];
-          5'h14: rdata = resc[e];
-          5'h15, 5'h16, 5'h17, 5'h18, 5'h19, 5'h1A: rdata = regs[96*e + 16*ri[2:0] +: 16];
-          default: rdata = 16'h0000;
-        endcase
-      end
+      rd_eng = 16'h0000;
+      case (o)
+        5'h00: rd_eng = {8'd0, entry[e]};
+        5'h01: rd_eng = {1'b0, enabled[e], fifo_counts[6*e + 3 +: 3], fifo_counts[6*e +: 3], pc[8*e +: 8]};
+        5'h02: rd_eng = {9'd0, flags[7*e +: 7]};
+        5'h03: rd_eng = shiftc[e];
+        5'h04: rd_eng = trapc[e];
+        5'h05: rd_eng = {9'd0, resyncc[e]};
+        5'h06, 5'h07, 5'h08, 5'h09: rd_eng = lutc[{e, o[1:0] - 2'd2}];
+        5'h0A, 5'h0B, 5'h0C, 5'h0D, 5'h0E, 5'h0F, 5'h10, 5'h11:
+          rd_eng = {7'd0, vpinc[{e, vi[2:0]}]};
+        5'h12: rd_eng = {3'd0, crcc[e]};
+        5'h13: rd_eng = polyc[e];
+        5'h14: rd_eng = resc[e];
+        5'h15, 5'h16, 5'h17, 5'h18, 5'h19, 5'h1A: rd_eng = regs[96*e + 16*ri[2:0] +: 16];
+        default: rd_eng = 16'h0000;
+      endcase
     end
   endfunction
 
@@ -148,7 +151,10 @@ module tre_host (
   wire [4:0] w_vi  = w_o - 5'h0A;
   wire [4:0] w_ri  = w_o - 5'h15;
   wire [7:0] w_oi  = addr - 8'h08;
-  wire [15:0] rd_now = rdata(addr);
+  reg  [15:0] rq_g, rq_e0, rq_e1;
+  reg  [1:0]  rq_c;
+  reg         rd_pend2;
+  wire [15:0] rd_now = rq_c[0] ? rq_e0 : rq_c[1] ? rq_e1 : rq_g;
 
   always @* begin
     ctrl_we = 1'b0; ctrl_run = 2'd0; ctrl_restart = 2'd0;
@@ -182,7 +188,8 @@ module tre_host (
       got_cmd <= 1'b0; got_addr <= 1'b0; cmd <= 8'd0; addr <= 8'd0; ph <= 3'd0;
       data_hi <= 8'd0; ctrl_tmp <= 8'd0; rd_lo <= 8'd0; row_sr <= 56'd0;
       need_peek <= 1'b0; pend_pop <= 1'b0; imem_err <= 1'b0;
-      byte_v <= 1'b0; rd_pend <= 1'b0; bq <= 8'd0;
+      byte_v <= 1'b0; rd_pend <= 1'b0; bq <= 8'd0; rd_pend2 <= 1'b0;
+      rq_g <= 16'd0; rq_e0 <= 16'd0; rq_e1 <= 16'd0; rq_c <= 2'd0;
       for (i = 0; i < 2; i = i + 1) begin
         entry[i] <= 8'd0; shiftc[i] <= 16'd0; trapc[i] <= 16'd0; resyncc[i] <= 7'd0;
         crcc[i] <= 13'd0; polyc[i] <= 16'd0; resc[i] <= 16'd0;
@@ -196,12 +203,20 @@ module tre_host (
         bitcnt <= 3'd0; tx_sr <= 8'd0;
         got_cmd <= 1'b0; got_addr <= 1'b0; ph <= 3'd0;
         need_peek <= 1'b0; pend_pop <= 1'b0;
-        byte_v <= 1'b0; rd_pend <= 1'b0;
+        byte_v <= 1'b0; rd_pend <= 1'b0; rd_pend2 <= 1'b0;
       end else begin
         byte_v <= done;
         if (done) bq <= b;
         if (rd_pend) begin
           rd_pend <= 1'b0;
+          rd_pend2 <= 1'b1;
+          rq_g  <= rd_glob(addr);
+          rq_e0 <= rd_eng(1'b0, addr[4:0]);
+          rq_e1 <= rd_eng(1'b1, addr[4:0]);
+          rq_c  <= {addr[7:5] == 3'd2, addr[7:5] == 3'd1};
+        end
+        if (rd_pend2) begin
+          rd_pend2 <= 1'b0;
           tx_sr <= rd_now[15:8];
           rd_lo <= rd_now[7:0];
           addr <= addr + 8'd1;
