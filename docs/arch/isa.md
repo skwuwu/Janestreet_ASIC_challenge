@@ -1,0 +1,739 @@
+# Transition-Row Engine — ISA Draft v0.2
+
+Status: draft for review. The encoding in sections 5–8 is intended to freeze once
+the golden model and the acceptance programs in section 12 run in simulation.
+
+Changes from v0.1:
+
+- 64-bit rows, 8-bit branch target (256 rows per engine), 8-bit immediate,
+  6 reserved must-be-zero bits.
+- Harvard organization: each engine owns a private instruction memory, one IHP
+  single-port SRAM macro `RM_IHPSG13_1P_256x64_c2_bm_bist`. The macro's
+  registered output is the fetch stage, with no branch penalty.
+- Four protocol-agnostic primitives with frozen encodings: edge resync, 16-bit
+  LFSR/CRC, run-length counter, timer capture.
+- Real macro area and timing from the PDK liberty files. Tile area corrected to
+  1.22 mm².
+- New sections: related work and implementation risk.
+
+## 1. Design principle
+
+The hardware implements only primitives that serial IO protocols have in common.
+Every protocol-specific decision lives in firmware. A program is a transition
+table: each instruction ("row") is one state of a Mealy machine. It waits for a
+condition, performs a set of actions, and picks one of two successor states.
+
+| Category | Hardware primitive | Firmware (transition table) |
+|---|---|---|
+| 1. Signal level | Independent `out` and `oe` per pin, both writable in the same cycle; 2-FF input synchronizer; per-pin stability filter; output inversion | Open-drain (`out=0` fixed, toggle `oe`), push-pull, direction turnaround |
+| 2. Timing | Auto-reloading timer, edge resync, timer capture, edge/level predicates, wait-for-condition, 2-input condition LUTs | Baud rate, sample point, CPOL/CPHA, setup/hold delays, clock recovery policy |
+| 3. Framing | Shift registers with configurable direction, width and fill bit; FIFOs; masked compare; run-length counter | Start/stop bits, CS, START/STOP conditions, address match policy, bit stuffing |
+| 4. Flow/error | Host-visible sticky flags, LFSR/CRC accumulator, trap (asynchronous abort) | ACK/NACK, clock stretching, stop-bit check, parity/CRC policy, error policy |
+| 5. Host path | Fixed SPI host interface, program/config load, FIFO access, status/IRQ | Command word formats per protocol |
+| 6. Concurrency | Independent engines, each with its own instruction memory; 4 global signal bits | Partitioning of protocols across engines |
+
+Voltage levels are set by the pads and are out of scope.
+
+The acceptance programs (section 12) required primitives beyond the initial list.
+All are protocol-agnostic:
+
+- **Trap**: a per-engine condition that aborts whatever the engine is doing and
+  jumps to a vector. Needed for SPI-target CS deassertion and I2C START/STOP,
+  both of which can occur at any point in a frame.
+- **Input stability filter**: I2C spike suppression (50 ns at 400 kHz), skewing
+  SDA against SCL so a data change at SCL fall is not taken for START/STOP, and
+  debouncing.
+- **Shift fill bit**: the value shifted into the vacated end of the output shift
+  register. With fill=1 an empty register releases an open-drain line.
+- **`S` / `I` predicates**: the next output bit and the last input bit, for
+  bit-serial decoding of host command words and the I2C R/W bit.
+- **Output inversion** in the pin crossbar: one virtual pin drives a differential
+  pair (USB D+/D-, 10BASE-T TD+/TD-).
+
+The stretch protocols (section 13) add four more, which keep firmware size bounded:
+
+- **Edge resync**: clock recovery for self-clocked links (USB, CAN).
+- **LFSR/CRC**: CRC5/CRC16 (USB), CRC15 (CAN), CRC8 (SMBus PEC) in one
+  configurable register; parity is its 1-bit case.
+- **Run-length counter**: bit stuffing and destuffing (USB, CAN, HDLC).
+- **Timer capture**: pulse-width measurement (auto-baud, 1-Wire, IR, PWM decode).
+
+## 2. Top level
+
+```
+                 +--------------------------------------------------------+
+ ui_in[7:5] ---->| Host SPI target  --> IMEM write (engine stopped)        |
+ uo_out[7] <-----|  (fixed HW)      --> config registers                  |
+                 |                  <-> per-engine TX/RX FIFOs, status    |
+                 |                                                        |
+                 |   IMEM 0: SRAM 256x64          IMEM 1: SRAM 256x64     |
+                 |       | (registered row)           | (registered row)  |
+                 |   engine 0  <---- SIG[3:0] ---->  engine 1             |
+                 |       |                             |                  |
+                 |   input crossbar (sync + filter + select + invert)     |
+                 |   output crossbar (select + invert, per physical pin)  |
+                 +--------------------------------------------------------+
+   ui_in[4:0], uio_in[7:0] --> input crossbar
+   uo_out[6:0], uio_out[7:0], uio_oe[7:0] <-- output crossbar
+```
+
+**Harvard organization.** Each engine fetches only from its own IMEM. Engines
+never read or write IMEM as data, and there is no self-modifying code. Constants
+come from the 8-bit immediate, from host-written registers, or from the FIFO. The
+host writes an engine's IMEM only while that engine is stopped, through the
+macro's single port.
+
+The first silicon target is `N_ENG = 2`. The word format allows up to 4 engines:
+4 `SIG` predicates and 2 engine bits in the output crossbar. A 4-engine build
+needs one more SRAM macro per engine (section 14).
+
+## 3. Pin plan
+
+| Pins | Use |
+|---|---|
+| `ui_in[7]` | `HOST_CSN` |
+| `ui_in[6]` | `HOST_SCK` |
+| `ui_in[5]` | `HOST_MOSI` |
+| `uo_out[7]` | `HOST_MISO` |
+| `ui_in[4:0]` | `IN0`–`IN4`, general protocol inputs |
+| `uo_out[6:0]` | `OUT0`–`OUT6`, general protocol outputs |
+| `uio[7:0]` | `BIO0`–`BIO7`, general bidirectional |
+
+The host interface uses no bidirectional pins, so all 8 `uio` pins stay available
+for protocols. Open-drain buses (I2C, 1-Wire) and tri-stated outputs (SPI-target
+MISO) must sit on `uio`. Up to four I2C buses can coexist.
+
+## 4. Engine state
+
+| State | Width | Notes |
+|---|---|---|
+| `PC` | 8 | Address presented to the IMEM this cycle |
+| `R0`–`R5` | 6 x 16 | General registers, host-writable as parameters; `R5` receives timer captures |
+| `TC` | 16 | Timer counter; `PSEL` (2 bit) selects which of R0–R3 is the reload period |
+| `OSR`, `oc` | 16 + 5 | Output shift register and shifted-bit count |
+| `ISR`, `ic` | 16 + 5 | Input shift register and received-bit count |
+| `CRC` | 16 | LFSR/CRC accumulator (width 1 = parity) |
+| `RL`, `RLB` | 4 + 1 | Run-length count and last bit |
+| `Z` | 1 | Zero flag from ALU ops |
+| `out[7:0]`, `oe[7:0]` | 16 | Virtual pin output and output-enable latches |
+| `F[3:0]` | 4 | Host-visible sticky flags |
+| `TRAP_ARMED` | 1 | |
+
+The host writes the per-engine configuration (section 11):
+
+- entry PC
+- shift configuration
+- trap predicate and vector
+- condition LUT slots `C0`–`C3`
+- per-virtual-pin input select, invert and filter length
+- LFSR width, polynomial and residue
+- resync predicate
+- run-length source, mode and length
+
+## 5. Row format (64 bits)
+
+```
+ 63   58 57 56     49 48    42 41    35 34    28 27 25 24       15 14     8 7      0
++-------+--+---------+--------+--------+--------+-----+-----------+--------+--------+
+| RSVD  |IS|  IMM8   |  WAIT  | PIN A  | PIN B  | TMR |    DP     | BRANCH |  TGT   |
+|   6   |1 |    8    | i|pred6| p3|t|s3| p3|t|s3|  3  | op4|a3|b3 | i|pred6|   8    |
++-------+--+---------+--------+--------+--------+-----+-----------+--------+--------+
+```
+
+| Field | Bits | Meaning |
+|---|---|---|
+| `RSVD` | 6 | Must be zero. The assembler and golden model reject nonzero values. |
+| `IS` | 1 | DP operand `b` is replaced by `IMM8` (section 7.3) |
+| `IMM8` | 8 | Zero-extended immediate. Must be zero when `IS=0`. |
+| `WAIT` | 7 | Invert + predicate. The row holds until this is true. |
+| `PIN A`, `PIN B` | 7 each | Virtual pin (3), target `out`/`oe` (1), source (3) |
+| `TMR` | 3 | Timer control |
+| `DP` | 10 | Datapath op (4) with two 3-bit operands |
+| `BRANCH` | 7 | Invert + predicate. Selects `TGT` instead of `PC+1`. |
+| `TGT` | 8 | Branch target |
+
+The extra 16 bits over v0.1 go only to the 8-bit target, the immediate and its
+select bit, and reserved bits. The datapath does not grow to fill them.
+
+### 5.1 Execution semantics
+
+Every engine evaluates one row per clock cycle.
+
+1. All predicates read state at the start of the cycle. Nothing a row does is
+   visible to its own `WAIT` or `BRANCH`.
+2. If the trap is armed and the trap predicate is true, the row is ignored, the
+   next row is the trap vector, and the trap disarms. This takes priority over
+   the row.
+3. Otherwise, if `WAIT` is false, the row stalls: no action, and the next row is
+   the same row. Timers, resync, autopull and autopush keep running.
+4. Otherwise all actions in the row commit at the clock edge, and the next row is
+   `BRANCH ? TGT : PC+1`.
+
+A row with no wait executes in one cycle. A wait releases on the first cycle its
+predicate is true, and the row's actions happen in that same cycle. Default
+encodings are `WAIT = TRUE` and `BRANCH = FALSE` (fall through).
+
+If both pin slots write the same pin and target, slot B wins.
+
+### 5.2 Fetch
+
+The SRAM read is synchronous: an address presented at a clock edge returns its
+row after that edge, and the macro's output register holds the current row. Each
+cycle the engine computes the next row address combinationally from the current
+row and predicates (stall, `PC+1`, `TGT` or trap vector) and presents it to the
+SRAM. The next row is therefore available in the next cycle whatever the
+decision, so branches, traps and stalls cost no extra cycles and the ISA timing
+in 5.1 holds exactly.
+
+Starting or restarting an engine costs one fetch cycle before the entry row
+executes. A stalled row is simply re-read.
+
+Because of rule 1, all 64 predicates, including the LUT slots, depend only on
+registered state. They are computed in parallel with the SRAM access. After the
+SRAM output, the critical path holds only the predicate select, the trap/branch
+decision and the next-address mux (section 10).
+
+## 6. Predicates (6-bit id)
+
+| Id | Name | Meaning |
+|---|---|---|
+| `0x00` | `TRUE` | Always (inverted: `FALSE`, park forever) |
+| `0x01` | `TICK` | Timer reached zero this cycle (one-cycle pulse) |
+| `0x02` | `S` | Next bit `OSR` would shift out |
+| `0x03` | `I` | Last bit shifted into `ISR` |
+| `0x04` | `OSRE` | OSR empty (`oc == out_bits`) |
+| `0x05` | `OSRL` | OSR on its last bit (`oc == out_bits-1`) |
+| `0x06` | `ISRF` | ISR full (`ic == in_bits`) |
+| `0x07` | `ISRL` | ISR one bit from full (`ic == in_bits-1`) |
+| `0x08` | `TXE` | TX FIFO (host to engine) empty |
+| `0x09` | `RXF` | RX FIFO (engine to host) full |
+| `0x0A` | `Z` | ALU zero flag |
+| `0x0B` | `ACC` | `CRC[w-1]`: parity bit for `w=1`, CRC output bit otherwise |
+| `0x0C`–`0x0F` | `SIG0`–`SIG3` | Global engine-to-engine signal bits |
+| `0x10`–`0x17` | `<pin>` | Level of virtual pin 0–7 (synchronized, filtered) |
+| `0x18`–`0x1F` | `rise(<pin>)` | Rising edge, one-cycle pulse |
+| `0x20`–`0x27` | `fall(<pin>)` | Falling edge, one-cycle pulse |
+| `0x28`–`0x2F` | `edge(<pin>)` | Either edge; the dual-edge primitive |
+| `0x30`–`0x33` | `C0`–`C3` | Condition LUT slots |
+| `0x34` | `CRCM` | `CRC` equals the configured residue |
+| `0x35` | `RUN` | `RL >= RL_LEN` (a stuff bit is due) |
+| `0x36`–`0x3F` | — | Reserved |
+
+**Condition LUT slots.** Each slot holds two predicate ids `pa` and `pb` from
+`0x00`–`0x2F` and a 4-bit truth table: `Cn = lut[{pa, pb}]`. This is how a
+condition on two pins becomes a single predicate. For example, I2C START/STOP is
+`edge(SDA) AND SCL` (`lut = 4'b1000`). Slots cannot reference slots.
+
+Edge predicates are single-cycle pulses, so a row must already be waiting when
+the edge arrives. Where that is not guaranteed, firmware waits on a level instead.
+
+## 7. Actions
+
+### 7.1 Pin slots
+
+`target`: 0 = `out`, 1 = `oe`. `source`:
+
+| Code | Syntax | Value written |
+|---|---|---|
+| 0 | — | No operation |
+| 1 | `0` | 0 |
+| 2 | `1` | 1 |
+| 3 | `~` | Toggle current value |
+| 4 | `S` | Next OSR output bit |
+| 5 | `~S` | Its inverse (open-drain data: `SDA.oe=~S`) |
+| 6 | `A` | `CRC[w-1]` (parity or CRC bit) |
+| 7 | `~A` | Its inverse |
+
+Open-drain is not a hardware mode. Firmware sets `out=0` once and then drives
+`oe`: `oe=1` pulls the line low and `oe=0` releases it. For output-only pins
+(`uo_out`), `oe` is ignored.
+
+### 7.2 Timer control
+
+| Code | Syntax | Effect |
+|---|---|---|
+| 0 | — | No change |
+| 1–4 | `T=R0` … `T=R3` | `TC <- Rn`, `PSEL <- n`, timer runs |
+| 5 | `T=half` | `TC <- R[PSEL] >> 1` (half-bit alignment) |
+| 6 | `T=stop` | Timer stops; `TICK` never fires |
+| 7 | `T=cap` | `R5 <- R[PSEL] - TC` (cycles elapsed since the last load), then `TC <- R[PSEL]` |
+
+While the timer runs, each cycle: if `TC == 0`, `TICK` fires and
+`TC <- R[PSEL]`; otherwise `TC <- TC - 1`. A load in the same cycle wins. A
+period register value of `n` gives a `TICK` every `n+1` cycles, so periodic waits
+do not drift.
+
+**Edge resync** (configuration, no row bits). If enabled, whenever the resync
+predicate (any id `0x00`–`0x2F`, usually `edge(<pin>)`) is true and the timer
+runs, `TC <- R[PSEL] >> 1`. This re-centers the sample point on every data
+transition, which is a digital PLL with hard synchronization. A timer action in
+the executed row takes priority. Phase-error-limited resynchronization (CAN SJW)
+is not provided; firmware can still disable resync between bits.
+
+### 7.3 Datapath ops
+
+`a` and `b` index registers: 0–5 = `R0`–`R5`, 6 = `ISR`, 7 = `OSR`. With `IS=1`,
+operand `b` is the zero-extended `IMM8`. This is allowed only for `MOV`, `XOR`,
+`AND` and `MATCH`; elsewhere `IS` must be 0.
+
+| Op | Syntax | Effect |
+|---|---|---|
+| 0 | — | No operation |
+| 1 | `SHO` | Shift OSR one bit; feeds CRC and run-length if configured |
+| 2 | `SHI p` | Shift level of virtual pin `p` into ISR; feeds CRC and run-length if configured |
+| 3 | `SHX p` | `SHO` and `SHI p` in the same cycle |
+| 4 | `PULL` | `OSR <- TX FIFO`, `oc <- 0`. If empty: TX underflow flag, OSR unchanged |
+| 5 | `PUSH` | `RX FIFO <- ISR` (right-aligned), ISR and `ic` cleared. If full: RX overflow flag |
+| 6 | `MOV a, b` | `reg[a] <- b`; writing ISR/OSR resets its count |
+| 7 | `XOR a, b` | `reg[a] ^= b`, sets `Z` |
+| 8 | `AND a, b` | `reg[a] &= b`, sets `Z` |
+| 9 | `DEC a` | `reg[a] -= 1`, sets `Z` |
+| A | `MATCH a, b` | `Z <- ((ISR ^ R[a]) & b) == 0` (address or sync-word match; `b` is the mask) |
+| B | `CLR a` | `reg[a] <- 0`; `CLR OSR` marks OSR empty |
+| C | `ACC a` | `CRC` control, see below; `b` must be 0 |
+| D | `FLAG a, b` | `a`: 0 clear, 1 set host flag `F[b]` |
+| E | `SIG a, b` | `a`: 0 clear, 1 set global `SIG[b]` (set wins over clear) |
+| F | `CTL a` | `a`: 0 `TRAP off`, 1 `TRAP on`, 2 `STUFF`; 3–7 reserved |
+
+`ACC a` sub-ops: 0 `CRC <- 0`; 1 `CRC <-` all ones (common CRC preset); 2 invert
+all `w` bits; 3 accumulate on; 4 accumulate off; 5 `CRC <- CRC << 1` without
+feedback (emits the next CRC bit on `A`); 6–7 reserved.
+
+`CTL STUFF` records an inserted or removed stuff bit in the run-length counter
+(section 8).
+
+## 8. Shift unit, CRC, run-length, FIFOs, flags, trap
+
+**OSR.** `out_bits` (1–16), direction (MSB/LSB first) and `fill` are configured
+per engine. `S` is `OSR[out_bits-1]` (MSB first) or `OSR[0]` (LSB first). `SHO`
+shifts toward the output end and inserts `fill` at the other. Loading the OSR
+replaces the bits at and above `out_bits` with `fill`, so after `out_bits` shifts
+`S` equals `fill`. `oc` saturates at `out_bits`, and `SHO` on an empty OSR only
+shifts in `fill`. **Autopull** (optional): whenever `OSRE` and the TX FIFO is not
+empty, the OSR reloads at the end of the cycle. A `SHO` in the reload cycle is
+dropped.
+
+**ISR.** `in_bits` (1–16) and direction are configured. Pushed words are always
+right-aligned: MSB-first shifts left with the new bit at bit 0, and LSB-first
+inserts at bit `in_bits-1` and shifts right. **Autopush** (optional): when `ISRF`
+and the RX FIFO has room, the ISR is pushed and cleared at the end of the cycle.
+
+**CRC.** Configured with width `w` (1–16), polynomial `P` (the `x^w` term is
+implicit) and residue `Q`. With accumulate on, every bit `x` that `SHO` shifts
+out or `SHI` shifts in (the source is selectable: in, out, or both) updates the
+register:
+
+```
+fb  = x ^ CRC[w-1]
+CRC = (CRC << 1) & mask(w)
+if fb: CRC ^= P
+```
+
+Bits are processed in wire order. With `w=1, P=1` this reduces to `CRC ^= x`,
+the v0.1 parity accumulator. To transmit a CRC, firmware drives `A` (or `~A`)
+and issues `ACC 5` once per bit. To check a received CRC, firmware shifts the
+CRC field in with accumulate on, then tests `CRCM`. Examples: USB CRC5
+`w=5, P=0x05, Q=0x0C`; USB CRC16 `w=16, P=0x8005, Q=0x800D`; CAN CRC15
+`w=15, P=0x4599`. CRC32 (Ethernet) is left to the host.
+
+**Run-length.** Configured with source (input or output bit stream), mode
+(consecutive ones, or consecutive equal bits) and length `RL_LEN` (1–8). For each
+bit `x` on the source stream:
+
+- Ones mode: `RL <- x ? RL+1 : 0`.
+- Equal mode: `RL <- (x == RLB) ? RL+1 : 1`, then `RLB <- x`.
+
+`RL` saturates at 15. `RUN` is true when `RL >= RL_LEN`. `CTL STUFF` applies the
+effect of a complementary stuff bit: `RL <- 0` in ones mode, or `RL <- 1,
+RLB <- ~RLB` in equal mode. Examples: USB is ones mode with length 6, CAN is
+equal mode with length 5, and HDLC is ones mode with length 5.
+
+**FIFOs.** Each engine has one TX (host to engine) and one RX (engine to host)
+FIFO, 16 bits x 4 entries each.
+
+**Flags.** Each engine has `F0`–`F3` (set by firmware), TX underflow and RX
+overflow. All are sticky, and the host clears them with write-1-to-clear. A
+masked OR of all flags forms `IRQ`, which the output crossbar can route to any
+output pin.
+
+**Trap.** Each engine has one trap: a predicate id (usually a LUT slot) and a
+vector. It is armed by `TRAP on` and disarmed when taken or by `TRAP off`. It is
+checked every cycle, including while a row is stalled.
+
+## 9. IO conditioning and derived limits
+
+The input path for each physical pin is a 2-FF synchronizer. Each engine then
+applies, per virtual pin: a 5-bit physical select, invert, a stability filter and
+a previous-value register for edges. The filter has length `N` in {0, 2, 4, 8}:
+the filtered level changes only after the input has been stable for `N` cycles.
+
+Physical input select codes are: 0–7 `ui_in`, 8–15 `uio_in`, 16–23 `uo_out`
+loopback (on-chip self-test between engines), 24–31 reserved.
+
+The output crossbar has one entry per physical output pin (`uo_out[6:0]`,
+`uio[7:0]`): enable, invert, engine (2 bit), virtual pin (3 bit), plus a code for
+`IRQ`. `uio_oe` follows the selected virtual pin's `oe`.
+
+**Response latency.** An external edge reaches the predicates 2–3 cycles later,
+plus `N` cycles of filter. A row that reacts drives the pad one cycle after it
+executes. Worst case with filters off: 3 cycles, 50 ns at 60 MHz, plus about 10 ns
+of pad round trip.
+
+**SPI target maximum SCK.** The target changes MISO on one edge, and the
+controller samples it half a period later:
+`T/2 >= 3 x 16.7 ns + 10 ns + t_su(controller) ~ 65 ns`. So
+**f_SCK <= ~7.5 MHz (f_clk/8)**. The same bound applies to the host interface,
+whose SCK is specified at <= 5 MHz for margin.
+
+**SPI controller.** SCK goes up to f_clk/4 (15 MHz). MISO is sampled through the
+same synchronizer, though, so data is reliable only up to about f_clk/8 unless
+firmware delays the sample row.
+
+**Engine minimum phase.** A row turns around in one cycle, so an engine
+alternating between two edge waits needs each phase to be at least 2 cycles.
+
+## 10. Timing budget
+
+These numbers come from the PDK liberty files for `RM_IHPSG13_1P_256x64_c2_bm_bist`
+(IHP-Open-PDK `2bbec755`). The CMOS5L SRAM library is a link to the SG13G2 one.
+
+| Parameter | slow 1.08 V / 125 °C | typ 1.20 V / 25 °C |
+|---|---|---|
+| Clock to `A_DOUT` | <= 5.46 ns | <= 3.27 ns |
+| `A_ADDR` setup | negative (-0.07 to -1.27 ns) | negative |
+| `A_ADDR` hold | 0.31–1.38 ns (fixed by hold buffers) | lower |
+
+At 60 MHz (16.67 ns), slow corner: 16.67 - 5.46 - 0.5 (clock uncertainty) =
+**10.7 ns** remains for the path from SRAM output to SRAM address:
+
+- `A_DOUT` buffering (the macro drives at most 0.064 pF)
+- predicate select: one 64:1 mux whose select comes from the row
+- trap/branch combination
+- 4:1 next-address mux (hold, `PC+1`, `TGT`, vector)
+
+Estimated at 5–6 ns with routing, which leaves about 5 ns of slack. This is an
+estimate until static timing analysis runs. The next-longest path is the 16-bit
+`DEC` (ripple carry, about 5 ns), still within budget. The 512-row macros are
+1.3 ns slower, which is one reason to stay at 256 rows.
+
+## 11. Host interface (sketch)
+
+SPI mode 0, MSB first, byte-oriented. A transaction starts when `HOST_CSN` goes
+low, followed by a command byte.
+
+| Cmd | Payload | Action |
+|---|---|---|
+| `0x02` | addr, then 2 bytes per register | Write config registers, auto-increment |
+| `0x03` | addr, then read 2 bytes per register | Read config/status, auto-increment |
+| `0x04` | run mask, restart mask | Start/stop engines; restart = fetch `ENTRY`, clear shift state, FIFOs, pins |
+| `0x10+e` | 2 bytes per word | Push into engine `e` TX FIFO |
+| `0x20+e` | read 2 bytes per word | Pop from engine `e` RX FIFO |
+| `0x30+e` | addr, then 8 bytes per row | Write engine `e` IMEM, auto-increment; ignored (host error flag) while `e` runs |
+
+The register map follows. It is subject to change in RTL.
+
+| Address | Register |
+|---|---|
+| `0x00` | ID / version |
+| `0x01` | Global status (running mask, IRQ) |
+| `0x02` | IRQ mask |
+| `0x08`–`0x16` | Output crossbar, one per physical output pin |
+| `0x20 + 0x20*e` | Engine `e`: entry, status (PC, FIFO levels, flags), shift config, trap, `C0`–`C3`, virtual pin config, CRC width/poly/residue, resync, run-length, `R0`–`R5` |
+
+On `rst_n`, all engines stop and all configuration resets. IMEM is not reset, and
+engines cannot run until the host loads them. A full reload is 2 x 256 rows x
+8 bytes = 4 KB, about 7 ms at 5 MHz.
+
+## 12. Acceptance programs
+
+Assembly syntax:
+
+```
+label:  [WAIT cond,] action, action, ... [-> target [if cond]]
+```
+
+- A condition can be prefixed with `!`.
+- `-> target` without `if` is unconditional.
+- `#n` is an immediate.
+- `; text` is a comment.
+
+All numbers below are for 60 MHz.
+
+### 12.1 UART TX (8N1, optional parity)
+
+Config: LSB first, `out_bits=8`, no autopull. `R0` = cycles per bit - 1
+(115200 baud: `R0=520`, -0.03 % error).
+
+```
+        TX.out=1, TX.oe=1, T=R0             ; idle high
+idle:   WAIT !TXE, PULL, TX.out=0, T=R0     ; start bit, restart bit timer
+bit:    WAIT TICK, TX.out=S, SHO -> bit if !OSRL
+        WAIT TICK, TX.out=1                 ; stop bit
+        WAIT TICK -> idle
+```
+
+5 rows. Parity: set CRC width 1 with accumulate on, insert `WAIT TICK, TX.out=A`
+before the stop bit, and clear the CRC in the stop-bit row.
+
+### 12.2 UART RX (hard case 1)
+
+Config: LSB first, `in_bits=9` (8 data + stop), autopush. `R0` = cycles per bit - 1.
+
+```
+        T=R0                                ; period register = R0
+idle:   WAIT fall(RX), T=half               ; start edge: next TICK at mid start bit
+        WAIT TICK -> idle if RX             ; high at mid start bit: glitch, ignore
+bit:    WAIT TICK, SHI RX -> bit if !ISRL   ; 8 data bits + stop bit at bit centers
+        -> idle if RX                       ; stop bit high: frame OK
+        WAIT RX, FLAG set 0 -> idle         ; framing error or break: wait for idle line
+```
+
+6 rows. After `T=half`, the timer reloads from `R0`, so every later `TICK` lands
+on a bit center. Each pushed word carries the stop bit in bit 8, which lets the
+host tie framing errors to individual bytes. `F0` is the sticky summary.
+
+### 12.3 SPI controller, modes 0–3 (hard case 2a)
+
+Pins: SCK, MOSI and CS on `uo_out`, MISO on `ui_in`. Config: MSB first,
+`out_bits=in_bits=8`, autopull, autopush. `R0` = half SCK period - 1.
+
+CPOL only sets the idle level of SCK. Every edge is a toggle, so one body serves
+both polarities, and CPHA selects the body.
+
+CPHA = 0 (modes 0, 2):
+
+```
+        SCK.out=CPOL, CS.out=1, T=R0
+idle:   WAIT !OSRE, CS.out=0, T=R0          ; byte available: select, restart phase
+        MOSI.out=S, SHO                     ; first bit before the leading edge
+lead:   WAIT TICK, SCK.out=~, SHI MISO      ; leading edge: sample
+        WAIT TICK, SCK.out=~, MOSI.out=S, SHO -> lead if !OSRE  ; trailing: next bit
+        WAIT TICK, CS.out=1 -> idle         ; CS hold, deselect
+```
+
+CPHA = 1 (modes 1, 3):
+
+```
+        SCK.out=CPOL, CS.out=1, T=R0
+idle:   WAIT !OSRE, CS.out=0, T=R0
+lead:   WAIT TICK, SCK.out=~, MOSI.out=S, SHO   ; leading edge: shift out
+        WAIT TICK, SCK.out=~, SHI MISO -> lead if !OSRE  ; trailing: sample
+        WAIT TICK, CS.out=1 -> idle
+```
+
+6 and 5 rows. Autopull refills the OSR two cycles after it empties, so CS stays
+low across bytes as long as the host keeps the FIFO fed. CS deasserts when the
+FIFO runs dry at a byte boundary. Longer framing can put a control bit in the
+FIFO word and decode it with `S`, as in 12.5.
+
+### 12.4 SPI target, modes 0–3 (hard case 2b)
+
+Pins: SCK, MOSI and CS are inputs; MISO is on a `uio` pin so it can tri-state.
+Config: MSB first, 8/8 bits, autopull, autopush. Trap: `rise(CS)` -> `idle`.
+
+`edge(SCK)` makes the program independent of CPOL. SCK idles at CPOL while CS is
+high, so the first edge after CS falls is always the leading edge.
+
+CPHA = 0:
+
+```
+idle:   MISO.oe=0, TRAP on                  ; released; CS rise anywhere lands here
+        CLR ISR                             ; drop a partial word from an aborted frame
+        WAIT !CS, MISO.oe=1, MISO.out=S, SHO  ; selected: first bit before leading edge
+lead:   WAIT edge(SCK), SHI MOSI            ; leading edge: sample
+        WAIT edge(SCK), MISO.out=S, SHO -> lead ; trailing edge: next bit
+```
+
+CPHA = 1:
+
+```
+idle:   MISO.oe=0, TRAP on
+        CLR ISR
+        WAIT !CS, MISO.oe=1
+lead:   WAIT edge(SCK), MISO.out=S, SHO     ; leading edge: shift out
+        WAIT edge(SCK), SHI MOSI -> lead    ; trailing edge: sample
+```
+
+5 rows each. Maximum SCK is about 7.5 MHz (section 9). If a frame is aborted,
+any partial OSR word left over is sent at the start of the next frame, unless
+one more row does `CLR OSR`.
+
+### 12.5 I2C controller (hard case 3)
+
+Pins: SDA and SCL on `uio`, open-drain. Config: MSB first, `out_bits=11`, fill=1,
+no autopull; `in_bits=9`, autopush. `R0` = half of tLOW - 1, `R1` = tHIGH - 1.
+At 400 kHz: `R0=39`, `R1=63`. At 100 kHz: `R0=149`, `R1=269`.
+
+The host sends one command word per bus action:
+
+| Bits | Meaning |
+|---|---|
+| 10 | `START` (repeated START allowed) before the 9 payload bits |
+| 9 | `STOP` only, no payload |
+| 8:0 | 9 bits clocked onto the bus: write = `{data, 1}`, read = `{0xFF, ack}` with `ack` 0 = ACK, 1 = NACK |
+
+Every payload clock samples SDA, so each pushed RX word is `{bus data, ack bit}`.
+For a write, bit 0 is the target's ACK. For a read, bits 8:1 are the data.
+
+```
+        SDA.out=0, SCL.out=0, T=R0          ; open-drain: out=0, oe=1 pulls low
+cmd:    WAIT !TXE, PULL
+        SHO -> start if S                   ; bit 10: START first
+d2:     SHO -> stop if S                    ; bit 9: STOP only
+bit:    WAIT TICK, SDA.oe=~S, SHO           ; mid-low: put bit on SDA (1 = release)
+        WAIT TICK, SCL.oe=0                 ; end of low: release SCL
+        WAIT SCL, T=R1                      ; clock stretching: wait for real high
+        WAIT TICK, SCL.oe=1, T=R0, SHI SDA -> bit if !OSRE  ; end of high: sample, SCL low
+        -> cmd
+start:  WAIT TICK, SDA.oe=0
+        WAIT TICK, SCL.oe=0
+        WAIT SCL, T=R1
+        WAIT TICK, SDA.oe=1                 ; SDA falls while SCL high: START
+        WAIT TICK, SCL.oe=1, T=R0 -> d2
+stop:   WAIT TICK, SDA.oe=1
+        WAIT TICK, SCL.oe=0
+        WAIT SCL, T=R1
+        WAIT TICK, SDA.oe=0 -> cmd          ; SDA rises while SCL high: STOP
+```
+
+18 rows. The ACK is read in the 9th clock of every byte. `WAIT SCL` after every
+SCL release handles clock stretching, and tHIGH is timed from the actual rise.
+Arbitration loss detection (multi-controller) is not implemented; it would take
+one more branch on SDA in the sample row.
+
+### 12.6 I2C target (hard case 4)
+
+Pins: SDA and SCL on `uio`, open-drain. Filters: SCL `N=2`, SDA `N=4`. The extra
+SDA delay is longer than the hold-time slop around SCL fall and shorter than the
+100 ns data setup time, so data changes never look like START/STOP.
+`C0 = edge(SDA) AND SCL`, and the trap is `C0` -> `evt`. `R0` = own address << 1;
+`R1` = data setup delay (>= 250 ns). Config: MSB first, `in_bits=8`, no autopush;
+`out_bits=8`, fill=1, no autopull.
+
+```
+        SDA.out=0, SCL.out=0, TRAP on
+idle:   WAIT FALSE                          ; park; only a bus event leaves
+evt:    SDA.oe=0, SCL.oe=0, TRAP on -> idle if SDA  ; SDA high now: it was a STOP
+        CLR ISR                             ; START: receive address byte
+abit:   WAIT rise(SCL), SHI SDA -> abit if !ISRL
+        MATCH R0, #0xFE                     ; Z = address match (R/W bit masked)
+        WAIT fall(SCL) -> idle if !Z        ; not addressed: wait for next START
+        SDA.oe=1, PUSH -> rd if I           ; ACK; report address+R/W; R/W=1: read
+wr:     WAIT fall(SCL), SDA.oe=0            ; end of ACK clock: release SDA
+wbit:   WAIT rise(SCL), SHI SDA -> wbit if !ISRL
+        WAIT fall(SCL), SDA.oe=1, PUSH -> wr    ; ACK the byte, hand it to the host
+rd:     WAIT fall(SCL), SCL.oe=1, SDA.oe=0  ; end of ACK clock: stretch SCL
+rdat:   WAIT !TXE, PULL                     ; stretch until the host supplies data
+        SDA.oe=~S, SHO, T=R1                ; first bit
+        WAIT TICK, SCL.oe=0                 ; after data setup time, release SCL
+rbit:   WAIT fall(SCL), SDA.oe=~S, SHO -> rbit if !OSRE ; after bit 8, S=fill releases SDA
+        WAIT rise(SCL) -> idle if SDA       ; controller NACK: done, wait for STOP
+        WAIT fall(SCL), SCL.oe=1 -> rdat    ; controller ACK: next byte
+```
+
+18 rows. The trap alone catches START, repeated START and STOP at any point,
+including mid-byte and during stretching. No row checks for them. When the host
+has not supplied read data in time, the target stretches SCL, so host latency
+becomes a protocol feature rather than a failure.
+
+### 12.7 Result
+
+| Program | Rows | Primitives exercised |
+|---|---|---|
+| UART TX | 5 | timer, `S`, OSR count |
+| UART RX | 6 | `fall`, `T=half`, level branch, per-byte stop bit, flag |
+| SPI controller CPHA0 / CPHA1 | 6 / 5 | toggle, two pin slots, autopull/autopush |
+| SPI target CPHA0 / CPHA1 | 5 / 5 | `edge`, trap, tri-state |
+| I2C controller | 18 | open-drain via `oe`, stretching wait, `S` command decode, fill |
+| I2C target | 18 | LUT condition, trap, filters, `MATCH` with immediate, `I`, target stretching |
+
+All four hard cases fit the format with no protocol-specific hardware. The
+largest program uses 18 of the 256 rows of one engine.
+
+## 13. Encoding headroom and stretch protocols
+
+The following encodings are kept free on purpose, so later work does not force a
+new word format:
+
+- Row bits `[63:58]` (must be zero today).
+- Predicates `0x36`–`0x3F` (10 ids).
+- `ACC` sub-ops 6–7 and the `ACC` `b` operand.
+- `CTL` sub-ops 3–7: candidates are 1-deep call/return, halt and FIFO routing
+  between engines.
+- Physical input select codes 24–31.
+
+All four stretch primitives are encoded in v0.2, so they do not consume this
+headroom.
+
+| Protocol | Assessment |
+|---|---|
+| JTAG, SWD, PS/2, 1-Wire | In reach with the v0.1 primitive set. TMS sequences decode from host words with `S`; SWD turnaround is an `oe` change; 1-Wire timing uses `T=cap`. |
+| CAN, 125–500 kbit/s | 120–480 cycles per bit. Resync on recessive-to-dominant edges, equal-mode run-length (5) for stuffing, CRC15, and arbitration as one branch comparing the sampled bit with `S`. SJW-limited soft sync is approximated by hard sync. |
+| Low-speed USB, 1.5 Mbit/s | 40 cycles per bit. TX: differential output by crossbar inversion, SE0 via two virtual pins in one row, NRZI as branches on `S`, ones-mode run-length (6), CRC5/CRC16. RX: resync on every transition, destuffing with `RUN` and `CTL STUFF`, CRC residue check with `CRCM`. Pad voltage compatibility with USB levels still has to be checked. |
+| 10BASE-T | TX only (Manchester at 6 cycles per half bit). RX is out of scope: with a 2–3 cycle synchronizer there is no margin to tell 0.5-bit from 1-bit edge spacing, plus preamble lock and CRC32, at 60 MHz. |
+
+## 14. Area
+
+| Block | Area | Share of 1.22 mm² |
+|---|---|---|
+| IMEM: 2 x `RM_IHPSG13_1P_256x64_c2_bm_bist` (784.48 x 118.78 µm each) | 0.186 mm² | 15.3 % |
+| Engine logic, ~2 x 480 flip-flops at ~52 µm² plus combinational (est. 2–3x) | ~0.15–0.2 mm² | ~12–16 % |
+| FIFOs (256 flip-flops), crossbars, host interface | ~0.05 mm² | ~4 % |
+| Total (estimate) | ~0.4–0.45 mm² | ~33–37 % |
+
+The engine logic is an estimate until synthesis. Area is not judged. The headroom
+makes `N_ENG = 4` plausible later: two more macros add 0.186 mm². The two macros
+fit side by side along the bottom edge (2 x 784.48 µm in a 1724 µm wide tile) or
+stacked.
+
+## 15. Related work
+
+| Design | Shared idea | Difference |
+|---|---|---|
+| RP2040 PIO | Pin side-set in every instruction ≈ the two pin slots in every row; FIFOs with autopull/autopush | PIO uses a per-instruction delay field and a 16-bit word; here an auto-reloading timer with resync handles timing, and each row also carries a wait, a 2-way branch and a trap |
+| NXP FlexIO | Autonomous timers and shifters | FlexIO has no program counter, and its timers and shifters are configured into fixed protocol shapes; here the row machine sequences everything and only timing and shifting run autonomously |
+| TI PRU | Deterministic single-cycle execution, direct pin access | PRU is a general RISC core; here a row is a whole Mealy transition (wait + actions + branch) with no register-to-pin move |
+| PSoC UDB | Small datapath plus programmable condition logic ≈ datapath plus LUT slots | UDB combinational logic is fixed at configuration; here conditions are selected per row from a predicate space |
+
+The distinguishing idea is the row: one instruction is one transition-table row.
+It waits on a predicate (including 2-pin LUT conditions), applies up to two pin
+actions plus a timer action and a datapath action in the cycle the condition
+holds, and chooses between two successors. Together with a trap that can
+preempt any row, this lets cross-pin conditions such as I2C START/STOP be handled
+without polling.
+
+## 16. Implementation risk: SRAM in the Tiny Tapeout flow
+
+- **Precheck:** the official `tt-support-tools` precheck already allows
+  `SRAM.drawing` and `DigiBnd.drawing` for `ihp-sg13cmos5l`.
+- **PDN:** the tile grid is a single Metal4 stripe layer, and the macro's supply
+  pins (`VDD!`, `VDDARRAY!`, `VSS!`) are Metal4 columns. In stock LibreLane, the
+  per-macro grid then has nothing to connect, and the PDN step fails (PDN-0233).
+  The published example (`kdp1965/ihp-um-janestreet-prism`, Apache-2.0) works
+  around this as follows:
+  - a `pdn_cfg.tcl` without the macro grid
+  - stripes aligned to the macro columns (`PDN_VPITCH` 44.96, `PDN_VOFFSET` 6.15)
+  - a flow plugin that extends the stripes across the macros
+  - local hardening published through `custom_gds`
+- **Simulation:** RTL tests use the PDK behavioral models (Apache-2.0) with
+  `-DSIM -DFUNCTIONAL`. The gate-level test also needs them.
+
+**Fallback.** The RTL hides the IMEM behind a wrapper with a registered,
+one-cycle read port. A flip-flop implementation of that wrapper keeps the ISA and
+the fetch timing identical, with fewer rows:
+
+| Fallback | Area |
+|---|---|
+| 32 rows per engine | 2 x 32 x 64 bits ≈ 0.21 mm² |
+| 64 rows per engine | ≈ 0.43 mm² |
+
+Every acceptance program fits in 32 rows.
+
+## 17. Open decisions
+
+1. SRAM integration route: reproduce the PDN workaround in the CI flow, or harden
+   locally and publish through `custom_gds`. A smoke design with only the two
+   macros decides this before core RTL depends on it.
+2. Register count. With the immediate, the acceptance programs use only `R0`–`R1`
+   (plus `R5` for captures), so `R2`–`R4` could be dropped to save area.
+3. `N_ENG = 4` after the first area and timing results.
