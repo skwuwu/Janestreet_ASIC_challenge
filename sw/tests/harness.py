@@ -588,6 +588,137 @@ class OneWireDevicePeer:
     held = False
 
 
+# ---------------------------------------------------------------- SWD
+
+JTAG_TO_SWD = 0xE79E
+
+
+def parity(x):
+    return bin(x).count("1") & 1
+
+
+class SwdTargetPeer:
+    """Behavioral Arm SW-DP on SWCLK (input) and SWDIO (push-pull, turnaround).
+
+    Requires a line reset, the JTAG-to-SWD sequence, a second line reset and
+    idle cycles before it answers. Counts SWCLK rising edges per transfer:
+    request on edges 1-8, turnaround 9, ACK driven after edges 9-11; reads
+    drive data after edges 12-43 and parity after 44 and release at 45, with
+    edge 46 the turnaround; writes sample data on edges 14-45 and parity on 46.
+    `wait` answers that many transfers with WAIT first.
+    """
+
+    def __init__(self, regs=None, wait=0, clk="uo0", dio="uio0"):
+        self.clk, self.dio = clk, dio
+        self.regs = {("dp", 0x0): 0x2BA01477}
+        self.regs.update(regs or {})
+        self.wait = wait
+        self.board = None
+        self.prev_clk = 0
+        self.state = "off"
+        self.window = 0
+        self.ones = self.zeros = 0
+        self.req = []
+        self.k = 0
+        self.data = 0
+        self.writes, self.reads, self.acks = [], [], []
+        self.errors = []
+
+    def _drive(self, v):
+        self.board.drive[self.dio] = v
+
+    def _line(self, bit):
+        """Line reset and selection tracking on edges outside transfers."""
+        self.window = ((self.window >> 1) | (bit << 15)) & 0xFFFF
+        if bit:
+            self.ones += 1
+            self.zeros = 0
+        else:
+            self.zeros += 1
+            if self.ones >= 50:
+                self.state = {"off": "off", "switched": "reset"}.get(self.state, "reset")
+            self.ones = 0
+        if self.state == "off" and self.window == JTAG_TO_SWD:
+            self.state = "switched"
+
+    def tick(self):
+        lv = self.board.level
+        clk, bit = lv[self.clk], lv[self.dio]
+        rising = clk and not self.prev_clk
+        self.prev_clk = clk
+        if not rising:
+            return
+        st = self.state
+        if st in ("off", "switched", "reset", "ready"):
+            if st == "ready" and bit == 1 and self.ones == 0:
+                self.state, self.req = "req", [1]
+                return
+            self._line(bit)
+            if self.state == "reset" and self.zeros >= 2:
+                self.state = "ready"
+            return
+        if st == "req":
+            self.req.append(bit)
+            if len(self.req) < 8:
+                return
+            r = self.req
+            start, apndp, rnw, a2, a3, par, stop, park = r
+            if not (start == 1 and stop == 0 and park == 1 and par == parity(apndp + 2 * rnw + 4 * a2 + 8 * a3)):
+                self.errors.append(("request", r))
+                self.state, self.ones, self.zeros = "ready", 0, 0
+                return
+            self.port = "ap" if apndp else "dp"
+            self.addr = (a2 << 2) | (a3 << 3)
+            self.rnw = rnw
+            if self.wait:
+                self.wait -= 1
+                self.ack = 0b010
+            else:
+                self.ack = 0b001
+            self.acks.append(self.ack)
+            self.state, self.k = "xfer", 8
+            return
+        # st == "xfer": self.k counts edges since the start of the request
+        self.k += 1
+        k = self.k
+        if 9 <= k <= 11:
+            self._drive((self.ack >> (k - 9)) & 1)
+            return
+        ok = self.ack == 0b001
+        if not ok:
+            if k == 12:
+                self._drive(None)
+            elif k == 13:
+                self._end()
+            return
+        if self.rnw:
+            value = self.regs.get((self.port, self.addr), 0)
+            if 12 <= k <= 43:
+                self._drive((value >> (k - 12)) & 1)
+            elif k == 44:
+                self._drive(parity(value))
+            elif k == 45:
+                self._drive(None)
+                self.reads.append((self.port, self.addr, value))
+            elif k == 46:
+                self._end()
+            return
+        if k == 12:
+            self._drive(None)
+        elif 14 <= k <= 45:
+            self.data |= bit << (k - 14)
+        elif k == 46:
+            if bit != parity(self.data):
+                self.errors.append(("write parity", self.data))
+            self.regs[(self.port, self.addr)] = self.data
+            self.writes.append((self.port, self.addr, self.data))
+            self.data = 0
+            self._end()
+
+    def _end(self):
+        self.state, self.ones, self.zeros = "ready", 0, 0
+
+
 # ---------------------------------------------------------------- host
 
 

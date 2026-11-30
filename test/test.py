@@ -9,7 +9,9 @@ import cocotb
 
 from sw.asm.asm import assemble
 from sw.tests.harness import (PROGRAMS, I2cControllerPeer, I2cTargetPeer, OneWireDevicePeer,
-                              SpiControllerPeer, SpiTargetPeer, UartSource, program, uart_decode)
+                              SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
+                              uart_decode)
+from sw.tests.test_swd import CONNECT, decode_read, request
 from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case, row_coverage
 from sw.asm import isa
 from tre_tb import HostAgent, ebase, make_board, read_regs, words_from, write_regs
@@ -161,6 +163,23 @@ async def test_onewire(dut):
     await b.run(until=lambda: len(agent.drains[0]) == 5, limit=400_000)
     assert agent.drains[0] == [0, 0x33] + rom
     assert peer.received == [[0x33]] and peer.violations == []
+
+
+
+@cocotb.test(skip=GL)
+async def test_swd(dut):
+    b = await make_board(dut, [program("swd_host.s", HALF=2)])
+    await b.load_all()
+    peer = b.add(SwdTargetPeer(wait=1))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, CONNECT + request(0, 1, 0x0) + request(1, 0, 0x4, 0xDEADBEEF) + request(1, 1, 0x4))
+    agent.drain(0)
+    await b.run(until=lambda: len(agent.drains[0]) == 5, limit=400_000)
+    w = agent.drains[0]
+    assert w[0] == 0b010 and w[1] == 0b001
+    assert decode_read(w[2:]) == (0b001, 0xDEADBEEF, 0)
+    assert peer.writes == [("ap", 0x4, 0xDEADBEEF)] and peer.errors == []
 
 
 FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "3"))

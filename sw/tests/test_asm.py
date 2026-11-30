@@ -18,6 +18,7 @@ ROWS = {
     "i2c_ctrl.s": 18,
     "i2c_tgt.s": 18,
     "onewire_ctrl.s": 20,
+    "swd_host.s": 48,
 }
 
 
