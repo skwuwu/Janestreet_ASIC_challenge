@@ -803,6 +803,29 @@ becomes a protocol feature rather than a failure.
 All four hard cases fit the format with no protocol-specific hardware. The
 largest program uses 18 of the 256 rows of one engine.
 
+### 12.8 Extended programs
+
+The same primitives carry the protocols beyond the acceptance set. Each one
+splits the work in the same way: firmware owns bit timing and line-level
+framing, and the host owns everything that is not time-critical.
+
+| Program | Rows | Firmware | Host |
+|---|---|---|---|
+| 1-Wire controller (`onewire_ctrl.s`) | 20 | reset and presence detect, write and read slots | ROM commands, CRC8 |
+| SWD host (`swd_host.s`) | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data and parity bits | parity, DP/AP transactions, retries on WAIT |
+| JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
+| CAN 2.0A node (`can_node.s`) | 130 | stuffing, CRC15, arbitration, ACK, bit and stuff errors | frame contents, retransmission, error counting, restart after an error |
+| Low-speed USB link (`usb_ls.s`) | 94 | SYNC, NRZI, stuffing, EOP, CRC16 | PIDs, CRC5, transactions |
+
+Limits that follow from this split, on purpose:
+
+- **CAN** has no error frames or fault confinement in firmware. A node that sees an
+  error stops and reports it, and the host restarts it.
+- **USB** handshakes must answer within the bus turnaround time (about 7.5 bit
+  times). That is too short for a round trip through the host interface, so the
+  USB program sends, receives and sniffs packets but is not a USB function.
+- **JTAG** has no adaptive clocking (RTCK).
+
 ## 13. Encoding headroom and stretch protocols
 
 The following encodings are kept free on purpose, so later work does not force a
@@ -820,7 +843,7 @@ headroom.
 
 | Protocol | Assessment |
 |---|---|
-| JTAG, SWD, PS/2, 1-Wire | In reach with the v0.1 primitive set. TMS sequences decode from host words with `S`; SWD turnaround is an `oe` change; 1-Wire timing uses `T=cap`. |
+| JTAG, SWD, PS/2, 1-Wire | Implemented except PS/2 (section 12.8). TMS walks and the last-bit TMS come from host words; SWD turnaround is an `oe` change. |
 | CAN, 125–500 kbit/s | 120–480 cycles per bit. Resync on recessive-to-dominant edges, equal-mode run-length (5) for stuffing, CRC15, and arbitration as one branch comparing the sampled bit with `S`. SJW-limited soft sync is approximated by hard sync. |
 | Low-speed USB, 1.5 Mbit/s | 40 cycles per bit. TX: differential output by crossbar inversion, SE0 via two virtual pins in one row, NRZI as branches on `S`, ones-mode run-length (6), CRC5/CRC16. RX: resync on every transition, destuffing with `RUN` and `CTL STUFF`, CRC residue check with `CRCM`. Pad voltage compatibility with USB levels still has to be checked. |
 | 10BASE-T | TX only (Manchester at 6 cycles per half bit). RX is out of scope: with a 2–3 cycle synchronizer there is no margin to tell 0.5-bit from 1-bit edge spacing, plus preamble lock and CRC32, at 60 MHz. |

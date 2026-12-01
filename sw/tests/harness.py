@@ -722,6 +722,128 @@ class SwdTargetPeer:
         self.state, self.ones, self.zeros = "ready", 0, 0
 
 
+# ---------------------------------------------------------------- JTAG
+
+TAP_NEXT = {                    # state: (next with TMS=0, next with TMS=1)
+    "reset": ("idle", "reset"), "idle": ("idle", "seldr"),
+    "seldr": ("capdr", "selir"), "capdr": ("shdr", "ex1dr"), "shdr": ("shdr", "ex1dr"),
+    "ex1dr": ("pausedr", "updr"), "pausedr": ("pausedr", "ex2dr"), "ex2dr": ("shdr", "updr"),
+    "updr": ("idle", "seldr"),
+    "selir": ("capir", "reset"), "capir": ("shir", "ex1ir"), "shir": ("shir", "ex1ir"),
+    "ex1ir": ("pauseir", "upir"), "pauseir": ("pauseir", "ex2ir"), "ex2ir": ("shir", "upir"),
+    "upir": ("idle", "seldr"),
+}
+JTAG_IDCODE, JTAG_USER, JTAG_BYPASS = 0b0001, 0b1000, 0b1111
+
+
+class JtagTap:
+    """One IEEE 1149.1 TAP: 4-bit IR, IDCODE, BYPASS and a 40-bit USER data
+    register that captures what was last written to it."""
+
+    IR_LEN, USER_LEN = 4, 40
+
+    def __init__(self, idcode):
+        self.idcode = idcode
+        self.state = "reset"
+        self.ir = JTAG_IDCODE
+        self.user = 0
+        self.sr, self.n = 0, 0          # active shift register and its length
+        self.tdo = None
+        self.updates = []
+
+    def _dr(self):
+        if self.ir == JTAG_IDCODE:
+            return self.idcode, 32
+        if self.ir == JTAG_USER:
+            return self.user, self.USER_LEN
+        return 0, 1                     # BYPASS and anything else
+
+    def rise(self, tms, tdi):
+        """Rising TCK edge: capture, shift or update in the current state, then move."""
+        st = self.state
+        if st == "capdr":
+            self.sr, self.n = self._dr()
+        elif st == "capir":
+            self.sr, self.n = 0b0001, self.IR_LEN
+        elif st in ("shdr", "shir"):
+            self.sr = (self.sr >> 1) | (tdi << (self.n - 1))
+        elif st == "updr":
+            if self.ir == JTAG_USER:
+                self.user = self.sr
+            self.updates.append(("dr", self.ir, self.sr))
+        elif st == "upir":
+            self.ir = self.sr
+            self.updates.append(("ir", self.sr))
+        self.state = TAP_NEXT[st][tms]
+        if self.state == "reset":
+            self.ir = JTAG_IDCODE
+
+    def fall(self):
+        """Falling TCK edge: TDO is the shift register LSB in Shift-xR, else off."""
+        self.tdo = self.sr & 1 if self.state in ("shdr", "shir") else None
+
+
+class JtagChainPeer:
+    """TAPs daisy-chained between the chip's TDI (into taps[0]) and TDO (out of
+    taps[-1]). Checks that TMS and TDI are stable for a cycle before each
+    rising edge."""
+
+    def __init__(self, taps, tck="uo0", tms="uo1", tdi="uo2", tdo="ui0"):
+        self.taps = taps
+        self.pins = tck, tms, tdi, tdo
+        self.board = None
+        self.prev = (0, 0, 0)
+        self.errors = []
+        self.rises = 0
+        self.high = self.max_high = 0
+
+    def tick(self):
+        tck, tms, tdi, tdo = self.pins
+        lv = self.board.level
+        now = (lv[tck], lv[tms], lv[tdi])
+        prev, self.prev = self.prev, now
+        if now[0]:
+            self.high += 1
+            self.max_high = max(self.max_high, self.high)
+        else:
+            self.high = 0
+        if now[0] and not prev[0]:
+            if now[1:] != prev[1:]:
+                self.errors.append(("setup", self.rises))
+            self.rises += 1
+            bit = now[2]
+            for t in self.taps:         # every TAP samples the TDO its neighbour drove before the edge
+                out = t.tdo if t.tdo is not None else 1
+                t.rise(now[1], bit)
+                bit = out
+        elif prev[0] and not now[0]:
+            for t in self.taps:
+                t.fall()
+            out = self.taps[-1].tdo
+            self.board.drive[tdo] = 1 if out is None else out     # pulled up when off
+
+
+def jtag_words(n, bits, walk=False, cap=False, a=0):
+    """Host words for one command: header, then the bits 16 per word, LSB first."""
+    words = [n << 3 | a << 2 | cap << 1 | walk]
+    for i in range(0, n, 16):
+        words.append((bits >> i) & 0xFFFF)
+    return words
+
+
+def jtag_tms(seq, cap=False):
+    """A TMS walk from a string of '0'/'1', first bit first."""
+    return jtag_words(len(seq), int(seq[::-1], 2), walk=True, cap=cap)
+
+
+def jtag_bits(words, n):
+    """RX words of an n-bit capture -> integer, first bit at bit 0."""
+    v = 0
+    for i, w in enumerate(words):
+        v |= w << (16 * i)
+    return v & ((1 << n) - 1)
+
+
 # ---------------------------------------------------------------- CAN
 
 CAN_POLY = 0x4599

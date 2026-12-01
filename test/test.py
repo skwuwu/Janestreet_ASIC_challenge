@@ -9,12 +9,14 @@ import cocotb
 
 from sw.asm.asm import assemble
 from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, I2cTargetPeer,
+                              JTAG_USER, JtagChainPeer, JtagTap, jtag_bits,
                               OneWireDevicePeer, can_host_words,
                               SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
                               usb_host_words, usb_pid, usb_token)
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_usb import rx_words
+from sw.tests.test_jtag import RESET_TO_IDLE, dr_scan, ir_scan
 from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case, row_coverage
 from sw.asm import isa
 from tre_tb import HostAgent, ebase, make_board, read_regs, words_from, write_regs
@@ -229,6 +231,30 @@ async def test_usb(dut):
     assert peer.received == [usb_token(USB_IN, 1, 0), usb_data(USB_DATA0, [0x80, 0x06, 0x00, 0x01, 0xFF])]
     assert agent.drains[0] == [0x8080, 0x8080] + rx_words(reply, 0x8001)
 
+
+
+@cocotb.test()
+async def test_jtag(dut):
+    """JTAG: both IDCODEs of a two-TAP chain, then a 40-bit USER register
+    written and read back through TAP 0 with TAP 1 in BYPASS."""
+    t0, t1 = JtagTap(0x4BA00477), JtagTap(0x06413041)
+    b = await make_board(dut, [program("jtag_ctrl.s", HALF=3)])
+    await b.load_all()
+    await b.start()
+    peer = b.add(JtagChainPeer([t0, t1]))
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    value = 0x9E3779B97F
+    agent.feed(0, RESET_TO_IDLE + dr_scan(64) +
+               ir_scan(8, JTAG_USER << 4 | 0xF) +        # the first bits reach TAP 1: BYPASS; TAP 0: USER
+               dr_scan(41, value << 1, cap=False) + dr_scan(41))
+    await b.run(until=lambda: len(agent.drains[0]) == 4 + 3, limit=200_000)
+    await b.run(50)
+    words = agent.drains[0]
+    assert peer.errors == [] and peer.max_high == 4
+    assert jtag_bits(words[:4], 64) == 0x06413041 | 0x4BA00477 << 32
+    assert t0.ir == JTAG_USER and ("dr", JTAG_USER, value) in t0.updates
+    assert jtag_bits(words[4:], 41) == value << 1      # TAP 1's bypass bit comes out first
 
 
 IRQ_ECHO = """

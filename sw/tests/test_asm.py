@@ -21,6 +21,7 @@ ROWS = {
     "swd_host.s": 48,
     "can_node.s": 130,
     "usb_ls.s": 94,
+    "jtag_ctrl.s": 44,
 }
 
 
