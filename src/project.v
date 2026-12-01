@@ -55,7 +55,9 @@ module tt_um_skwuwu_protocol_emu (
   wire [31:0] cfg_shift, cfg_trap, cfg_resync, cfg_crc, cfg_poly, cfg_res;
   wire [127:0] cfg_lut;
   wire [143:0] cfg_vpin;
-  wire [104:0] outsel;
+  wire [119:0] outsel;
+  wire [17:0] cfg_irq;
+  reg         irq_q;
   wire        miso;
 
   wire [1:0]  enabled;
@@ -74,9 +76,9 @@ module tt_um_skwuwu_protocol_emu (
       .imem_we(imem_we), .imem_waddr(imem_waddr), .imem_wdata(imem_wdata),
       .cfg_entry(cfg_entry), .cfg_shift(cfg_shift), .cfg_trap(cfg_trap), .cfg_resync(cfg_resync),
       .cfg_lut(cfg_lut), .cfg_vpin(cfg_vpin), .cfg_crc(cfg_crc), .cfg_poly(cfg_poly),
-      .cfg_res(cfg_res), .outsel(outsel),
+      .cfg_res(cfg_res), .cfg_irq(cfg_irq), .outsel(outsel),
       .enabled(enabled), .pc(pc), .fifo_counts(fifo_counts), .flags(flags), .regs(regs),
-      .rx_head(rx_head)
+      .rx_head(rx_head), .irq(irq_q)
   );
 
   // ------------------------------------------------------------ engines
@@ -119,26 +121,65 @@ module tt_um_skwuwu_protocol_emu (
     else sig <= (sig & ~(sig_clr[3:0] | sig_clr[7:4])) | sig_set[3:0] | sig_set[7:4];
   end
 
+  genvar g;
+
   // ------------------------------------------------------------ IMEM
+  // Host row writes land one cycle late through per-macro registers, so each
+  // macro's 64 data pins are driven from flops placed next to it instead of
+  // one net spanning both macros. Each copy loads only on its own write
+  // strobe, which also keeps synthesis from merging the two copies.
+  generate
+    for (g = 0; g < 2; g = g + 1) begin : g_wr
+      reg [63:0] wdata;
+      reg [7:0]  waddr;
+      reg        we;
+      always @(posedge clk) begin
+        if (!rst_i) we <= 1'b0;
+        else we <= imem_we[g] & ~enabled[g];
+        if (imem_we[g]) begin
+          wdata <= imem_wdata;
+          waddr <= imem_waddr;
+        end
+      end
+    end
+  endgenerate
   imem u_imem0 (
-      .clk(clk), .wen(imem_we[0] & ~enabled[0]), .ren(enabled[0]),
-      .addr(enabled[0] ? eng_addr[7:0] : imem_waddr), .din(imem_wdata), .dout(rows[63:0])
+      .clk(clk), .wen(g_wr[0].we & ~enabled[0]), .ren(enabled[0]),
+      .addr(enabled[0] ? eng_addr[7:0] : g_wr[0].waddr), .din(g_wr[0].wdata), .dout(rows[63:0])
   );
   imem u_imem1 (
-      .clk(clk), .wen(imem_we[1] & ~enabled[1]), .ren(enabled[1]),
-      .addr(enabled[1] ? eng_addr[15:8] : imem_waddr), .din(imem_wdata), .dout(rows[127:64])
+      .clk(clk), .wen(g_wr[1].we & ~enabled[1]), .ren(enabled[1]),
+      .addr(enabled[1] ? eng_addr[15:8] : g_wr[1].waddr), .din(g_wr[1].wdata), .dout(rows[127:64])
   );
+
+  // ------------------------------------------------------------ IRQ
+  // Per engine: flags [6:0] masked by cfg_irq[6:0], RX FIFO not empty
+  // (cfg_irq[7]), TX FIFO not full (cfg_irq[8]). Registered, OR of engines.
+  wire [1:0] eng_irq;
+  generate
+    for (g = 0; g < 2; g = g + 1) begin : g_irq
+      assign eng_irq[g] = |(flags[7*g +: 7] & cfg_irq[9*g +: 7])
+                          | (cfg_irq[9*g + 7] & (fifo_counts[6*g + 3 +: 3] != 3'd0))
+                          | (cfg_irq[9*g + 8] & (fifo_counts[6*g +: 3] != 3'd4));
+    end
+  endgenerate
+  always @(posedge clk) begin
+    if (!rst_i) irq_q <= 1'b0;
+    else irq_q <= |eng_irq;
+  end
 
   // ------------------------------------------------------------ output crossbar
   // Physical outputs 0-6 = uo_out[6:0], 7-14 = uio[7:0].
+  // Selector [0] enable, [1] invert, [3:2] engine, [6:4] virtual pin,
+  // [7] IRQ instead of a virtual pin (driven, oe = 1).
   wire [14:0] drv_out, drv_oe;
-  genvar g;
   generate
     for (g = 0; g < 15; g = g + 1) begin : g_xbar
-      wire [6:0] s  = outsel[7*g +: 7];
+      wire [7:0] s  = outsel[8*g +: 8];
       wire [3:0] ix = {s[2], s[6:4]};
-      assign drv_out[g] = s[0] & (out[ix] ^ s[1]);
-      assign drv_oe[g]  = s[0] & oe[ix];
+      wire       v  = s[7] ? irq_q : out[ix];
+      assign drv_out[g] = s[0] & (v ^ s[1]);
+      assign drv_oe[g]  = s[0] & (s[7] | oe[ix]);
     end
   endgenerate
 

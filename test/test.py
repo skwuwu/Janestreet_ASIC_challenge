@@ -230,6 +230,44 @@ async def test_usb(dut):
     assert agent.drains[0] == [0x8080, 0x8080] + rx_words(reply, 0x8001)
 
 
+
+IRQ_ECHO = """
+.shift out=msb obits=16 in=msb ibits=16
+.irq rx f0 pin=uo6 inv
+top:    WAIT !TXE, PULL
+        MOV ISR, OSR
+        PUSH
+        FLAG set 0 -> top
+"""
+
+
+@cocotb.test()
+async def test_irq(dut):
+    """IRQ on uo6 (active low): RX FIFO not empty or F0, cleared by pop and W1C."""
+    prog = assemble(IRQ_ECHO)
+    b = await make_board(dut, [prog])
+    await b.load_all()
+    await b.start()
+    await b.run(10)
+    irq = lambda: not b.level["uo6"]
+    assert not irq()
+    status = await b.host_do(read_regs(0x01, 1))
+    assert not words_from(status, 2)[0] & 0x200
+    await b.host_do([0x10] + [0x12, 0x34])
+    await b.run(until=irq, limit=200)
+    status = await b.host_do(read_regs(0x01, 1))
+    assert words_from(status, 2)[0] & 0x200
+    rx = await b.host_do([0x20, 0, 0])
+    assert words_from(rx, 1) == [0x1234]
+    await b.run(10)
+    assert irq()                                # F0 is still set
+    await b.host_do(write_regs(ebase(0) + 0x02, [0x01]))
+    await b.run(10)
+    assert not irq()
+    mask = await b.host_do(read_regs(ebase(0) + 0x1B, 1))
+    assert words_from(mask, 2) == [0x081]
+
+
 FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "3"))
 FUZZ_SEED0 = int(os.environ.get("FUZZ_SEED0", "1"))
 FUZZ_CYCLES = int(os.environ.get("FUZZ_CYCLES", "4000"))
@@ -250,10 +288,15 @@ async def test_fuzz_lockstep(dut):
         b.add(PadNoise(rng, noise))
         visited = [set(), set()]
 
+        irq = {"edges": 0, "last": 0}
+        irq_pin = any(v == "irq" for p in progs for v, _ in p.config.outputs.values())
+
         def track():
             for e, eng in enumerate(b.model.engines):
                 if eng.enabled:
                     visited[e].add(eng.pc)
+            irq["edges"] += b.model.irq != irq["last"]
+            irq["last"] = b.model.irq
         b.on_step = track
         await b.start()
         host = b.add(HostChaos(b.host, rng, len(progs), len(progs[0].words)))
@@ -264,6 +307,8 @@ async def test_fuzz_lockstep(dut):
         await check_state(b)
         cov = row_coverage(progs, visited)
         total = cov if total is None else total + cov
+        dut._log.info(f"seed {seed}: IRQ {'on a pin' if irq_pin else 'unrouted'}, "
+                      f"{irq['edges']} IRQ edges")
         dut._log.info(f"seed {seed}: rows visited {[len(v) for v in visited]}, "
                       f"ops {sorted(k[1] for k in cov if k[0] == 'op')}")
     ops = sorted(k[1] for k in total if k[0] == "op")

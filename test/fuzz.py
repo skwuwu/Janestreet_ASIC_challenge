@@ -94,6 +94,9 @@ def random_config(rng, n_rows):
         if rng.random() < 0.7:
             c.regs[r] = rng.randint(0, 20)
     c.outputs = {}
+    # level sources (RX not empty, TX not full) and single flags toggle the
+    # IRQ often; a random mask is usually stuck high on some sticky flag
+    c.irq_mask = rng.choice([1 << 7, 1 << 8, 1 << rng.randrange(7), rng.randrange(1 << 9)])
     return c
 
 
@@ -107,6 +110,12 @@ def random_case(seed, n_rows=24, n_eng=2):
         if rng.random() < 0.7:
             e = rng.randrange(n_eng)
             progs[e].config.outputs[phys] = (rng.randrange(isa.NUM_VPINS), rng.random() < 0.3)
+    if rng.random() < 0.85:         # the chip IRQ on one output, compared every cycle
+        phys = rng.choice(list(isa.PHYS_OUT))
+        for p in progs:
+            p.config.outputs.pop(phys, None)
+        progs[0].config.outputs[phys] = ("irq", rng.random() < 0.5)
+        progs[1].config.irq_mask = 0    # one engine's sources, so the OR is not stuck high
     return rng, progs
 
 
@@ -139,7 +148,7 @@ class PadNoise(GenPeer):
 
 
 class HostChaos(HostAgent):
-    """HostAgent plus random R0-R5 writes and restarts at a random entry row.
+    """HostAgent plus random R0-R5 writes, flag clears and restarts at a random entry row.
     `stop()` lets the current transaction finish, then the agent goes quiet."""
 
     def __init__(self, host, rng, n_eng, n_rows):
@@ -175,9 +184,11 @@ class HostChaos(HostAgent):
                 _, rx_n = yield from self.status(e)
                 if rx_n:
                     yield from self.txn([0x20 + e] + [0] * (2 * self.rng.randint(1, rx_n)))
-            elif r < 0.85:
+            elif r < 0.8:
                 reg = self.rng.randrange(isa.NUM_REGS)
                 yield from self.txn(write_regs(ebase(e) + 0x15 + reg, [self.rng.randint(0, 0xFFFF)]))
+            elif r < 0.88:
+                yield from self.txn(write_regs(ebase(e) + 0x02, [self.rng.randrange(0x80)]))
             elif r < 0.95:
                 yield from self.kick(e)
             else:
@@ -196,10 +207,9 @@ async def check_state(board):
         rx = await board.host_do(read_regs(ebase(e) + 0x15, isa.NUM_REGS))
         regs = words_from(rx, 2)
         want_status = eng.pc | len(eng.txf) << 8 | len(eng.rxf) << 11 | int(eng.enabled) << 14
-        want_flags = sum(b << i for i, b in enumerate(eng.flags)) | \
-            eng.hw_flags["tx_underflow"] << 4 | eng.hw_flags["rx_overflow"] << 5
-        got = (status, flags & 0x3F, regs)
+        want_flags = m.flags(e)
+        got = (status, flags, regs)
         want = (want_status, want_flags, [r & 0xFFFF for r in eng.r])
-        assert got == want, (f"engine {e} state: RTL status={status:#06x} flags={flags & 0x3F:#04x} "
+        assert got == want, (f"engine {e} state: RTL status={status:#06x} flags={flags:#04x} "
                              f"regs={[hex(r) for r in regs]} / model status={want_status:#06x} "
                              f"flags={want_flags:#04x} regs={[hex(r) for r in want[2]]}")

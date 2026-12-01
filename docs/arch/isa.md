@@ -1,10 +1,19 @@
-# Transition-Row Engine — ISA Draft v0.4
+# Transition-Row Engine — ISA Draft v0.5
 
 Status: the encoding in sections 5–8 is frozen. The golden model
 (`sw/asm/model.py`) runs every acceptance program in section 12 in simulation;
 the pytest suite is in `sw/tests`. The RTL (`src/`) matches the golden model
 cycle by cycle in the cocotb suite (`test/`) and closes 60 MHz timing in all
 three signoff corners (section 10).
+
+Changes from v0.4:
+
+- Section 8 and 11 define the implemented `IRQ`: a per-engine source mask
+  (flags, RX FIFO not empty, TX FIFO not full), registered, routed through the
+  output crossbar.
+- Section 7.2 records how edge resync interacts with a pin the engine drives.
+- Section 11: host IMEM row writes reach the macro one cycle later, through
+  per-macro registers.
 
 Changes from v0.3:
 
@@ -288,6 +297,21 @@ transition, which is a digital PLL with hard synchronization. A timer action in
 the executed row takes priority. Phase-error-limited resynchronization (CAN SJW)
 is not provided; firmware can still disable resync between bits.
 
+Resync also sees the engine's own edges. The input path of a bidirectional pin
+follows what the engine drives, and so does a loopback select, so on a
+half-duplex line every transition the engine drives re-centers its own timer
+2–3 cycles later (plus any external loop delay). With a free-running bit timer
+this stretches each bit that ends in a driven transition by that latency plus
+one cycle. This is a property of the architecture, not something the RTL
+filters. Programs handle it in one of two ways:
+
+- Accept it where the protocol resynchronizes on edges anyway. The CAN node
+  (`programs/can_node.s`) reloads half a bit on every tick, so its own edges
+  move its sample point to the bus as seen through the transceiver.
+- Leave resync off and re-center in firmware: a row that waits for a received
+  edge issues `T=half`. The low-speed USB transceiver (`programs/usb_ls.s`)
+  does this, and its transmit edges stay exactly on the bit grid.
+
 ### 7.3 Datapath ops
 
 `a` and `b` index registers: 0–5 = `R0`–`R5`, 6 = `ISR`, 7 = `OSR`. With `IS=1`,
@@ -369,10 +393,17 @@ equal mode with length 5, and HDLC is ones mode with length 5.
 **FIFOs.** Each engine has one TX (host to engine) and one RX (engine to host)
 FIFO, 16 bits x 4 entries each.
 
-**Flags.** Each engine has `F0`–`F3` (set by firmware), TX underflow and RX
-overflow. All are sticky, and the host clears them with write-1-to-clear. A
-masked OR of all flags forms `IRQ`, which the output crossbar can route to any
-output pin.
+**Flags.** Each engine has `F0`–`F3` (set by firmware), TX underflow, RX
+overflow and a host-side flag for a push into a full TX FIFO. All are sticky,
+and the host clears them with write-1-to-clear.
+
+**IRQ.** Each engine has a source mask (host register `E+0x1B`) over its seven
+flags, "RX FIFO not empty" and "TX FIFO not full". The chip `IRQ` is the OR over
+engines of the masked sources, registered: it follows a condition one cycle
+later. The output crossbar can route it to any output pin, optionally inverted
+for an active-low line. The level sources let a host sleep until data arrives or
+room appears instead of polling; firmware can raise an interrupt with
+`FLAG set n` on a masked flag.
 
 **Trap.** Each engine has one trap: a predicate id (usually a LUT slot) and a
 vector. It is armed by `TRAP on` and disarmed when taken or by `TRAP off`. It is
@@ -501,8 +532,8 @@ ignore writes.
 | Address | Register | Fields |
 |---|---|---|
 | `0x00` | ID | `0x5452` |
-| `0x01` | Global status | `[1:0]` running mask, `[8]` IMEM write error (sticky) |
-| `0x08`–`0x16` | Output crossbar, physical pins `uo0`–`uo6`, `uio0`–`uio7` | `[0]` enable, `[1]` invert, `[3:2]` engine, `[6:4]` virtual pin |
+| `0x01` | Global status | `[1:0]` running mask, `[8]` IMEM write error (sticky), `[9]` `IRQ` |
+| `0x08`–`0x16` | Output crossbar, physical pins `uo0`–`uo6`, `uio0`–`uio7` | `[0]` enable, `[1]` invert, `[3:2]` engine, `[6:4]` virtual pin, `[7]` drive `IRQ` instead (oe = 1) |
 | `E+0x00` | Entry row | `[7:0]` |
 | `E+0x01` | Engine status (read only) | `[7:0]` PC, `[10:8]` TX FIFO level, `[13:11]` RX FIFO level, `[14]` running |
 | `E+0x02` | Flags, write 1 to clear | `[3:0]` `F0`–`F3`, `[4]` TX underflow, `[5]` RX overflow, `[6]` host push to a full TX FIFO |
@@ -515,6 +546,7 @@ ignore writes.
 | `E+0x13` | CRC polynomial | |
 | `E+0x14` | CRC residue | |
 | `E+0x15`–`0x1A` | `R0`–`R5` | Read returns the live register |
+| `E+0x1B` | IRQ mask | `[6:0]` flags as in `E+0x02`, `[7]` RX FIFO not empty, `[8]` TX FIFO not full |
 
 `E = 0x20 + 0x20*e`. Configuration registers are meant to change only while the
 engine is stopped; `R0`–`R5` may be written at any time.
@@ -534,13 +566,13 @@ Semantics the RTL defines:
   removes nothing.
 - **Push.** A push into a full TX FIFO is dropped and sets the flag at bit 6.
 - **IMEM writes** to a running engine are dropped and set the IMEM write error
-  bit.
+  bit. A row reaches the macro one cycle after its last byte, through a
+  register next to each macro.
 
 `rst_n` passes through a 2-FF synchronizer, so the internal reset starts and ends
 two cycles after the pin. On reset, all engines stop and all configuration
 resets. IMEM is not reset, and engines cannot run until the host loads them. A
-full reload is 2 x 256 rows x 8 bytes = 4 KB, about 7 ms at 5 MHz. The IRQ
-output is not implemented yet.
+full reload is 2 x 256 rows x 8 bytes = 4 KB, about 7 ms at 5 MHz.
 
 ## 12. Acceptance programs
 

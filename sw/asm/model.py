@@ -50,6 +50,7 @@ class Engine:
         self.txf = deque()
         self.rxf = deque()
         self.hw_flags = {"tx_underflow": 0, "rx_overflow": 0}
+        self.hfull = 0                  # host pushed into a full TX FIFO
         self.cycles = 0
         self.rows_executed = 0
 
@@ -344,6 +345,7 @@ class System:
                     raise ValueError(f"{phys} driven by two engines")
                 self.outmap[phys] = (e, vpin, inv)
         self.host_flags = {"tx_full": 0}
+        self.irq = 0                    # registered IRQ output
 
     # ---- host interface ---------------------------------------------------
     def start(self, *idx):
@@ -360,6 +362,7 @@ class System:
         f = self.engines[e].txf
         if len(f) >= isa.FIFO_DEPTH:
             self.host_flags["tx_full"] = 1
+            self.engines[e].hfull = 1
             return False
         f.append(word & isa.WORD_MASK)
         return True
@@ -371,12 +374,42 @@ class System:
     def set_reg(self, e, r, value):
         self.engines[e].r[r] = value & isa.WORD_MASK
 
+    def flags(self, e):
+        """Engine flags register: F0-F3, TX underflow, RX overflow, host push to full."""
+        eng = self.engines[e]
+        return (sum(f << i for i, f in enumerate(eng.flags)) | eng.hw_flags["tx_underflow"] << 4
+                | eng.hw_flags["rx_overflow"] << 5 | eng.hfull << 6)
+
+    def clear_flags(self, e, mask):
+        """Host write-1-to-clear of the flags register."""
+        eng = self.engines[e]
+        for i in range(4):
+            if mask >> i & 1:
+                eng.flags[i] = 0
+        if mask & 0x10:
+            eng.hw_flags["tx_underflow"] = 0
+        if mask & 0x20:
+            eng.hw_flags["rx_overflow"] = 0
+        if mask & 0x40:
+            eng.hfull = 0
+
+    def irq_level(self):
+        """OR over engines of masked flags, RX FIFO not empty, TX FIFO not full."""
+        for e, eng in enumerate(self.engines):
+            m = eng.cfg.irq_mask
+            if (self.flags(e) & m & 0x7F or m >> 7 & 1 and eng.rxf
+                    or m >> 8 & 1 and len(eng.txf) < isa.FIFO_DEPTH):
+                return 1
+        return 0
+
     # ---- pads ---------------------------------------------------------------
     def pin_out(self, phys):
         """(out, oe) driven on a physical output pin, or None if unmapped."""
         if phys not in self.outmap:
             return None
         e, v, inv = self.outmap[phys]
+        if v == "irq":
+            return self.irq ^ int(inv), 1
         eng = self.engines[e]
         return eng.out[v] ^ int(inv), eng.oe[v]
 
@@ -399,6 +432,7 @@ class System:
 
     # ---- clock --------------------------------------------------------------
     def step(self):
+        irq = self.irq_level()
         sig_set = sig_clr = 0
         uo = self.uo_out()
         level_sets = [e.levels(self.sync2) for e in self.engines]
@@ -415,4 +449,5 @@ class System:
                [(uo >> i) & 1 for i in range(8)]
         self.sync2 = self.sync1
         self.sync1 = pads
+        self.irq = irq
         self.cycle += 1

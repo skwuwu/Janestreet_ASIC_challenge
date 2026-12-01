@@ -19,6 +19,9 @@ Directives (engine configuration, one per line):
     .crc [width=N] [poly=X] [residue=X] [src=in|out|both]
     .rl [src=in|out] [mode=ones|equal] [len=N]
     .resync COND             timer resync predicate
+    .irq [EVENT ...] [pin=PHYS] [inv]
+                             IRQ sources of this engine: f0-f3, txu, rxo, hfull, rx (RX FIFO
+                             not empty), tx (TX FIFO not full); pin routes the chip IRQ to PHYS
     .entry LABEL
 """
 
@@ -69,6 +72,7 @@ class EngineConfig:
     rl_mode: str = "ones"
     rl_len: int = 8
     resync_pred: int | None = None
+    irq_mask: int = 0                            # flags [6:0], RX not empty [7], TX not full [8]
     regs: list = field(default_factory=lambda: [0] * isa.NUM_REGS)
 
     def to_dict(self):
@@ -285,6 +289,22 @@ class _Assembler:
             if inv:
                 raise AsmError(".resync condition cannot be inverted", line)
             cfg.resync_pred = pid
+        elif d == ".irq":
+            events = {"f0": 0, "f1": 1, "f2": 2, "f3": 3, "txu": 4, "rxo": 5, "hfull": 6,
+                      "rx": 7, "tx": 8}
+            o = self.kv(args, line)
+            for k in o:
+                if k in events:
+                    cfg.irq_mask |= 1 << events[k]
+                elif k not in ("pin", "inv"):
+                    raise AsmError(f"unknown IRQ event {k}", line)
+            if "pin" in o:
+                phys = o["pin"]
+                if phys not in isa.PHYS_OUT:
+                    raise AsmError(f"{phys} is not an output", line)
+                cfg.outputs[phys] = ("irq", bool(o.get("inv")))
+            elif o.get("inv"):
+                raise AsmError("inv needs pin=", line)
         elif d == ".entry":
             self.pending_entry = (args[0], line)
         else:

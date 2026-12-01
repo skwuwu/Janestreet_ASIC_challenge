@@ -71,18 +71,36 @@ module tre_engine (
     mask16 = (n >= 5'd16) ? 16'hFFFF : ((16'h0001 << n) - 16'h0001);
   endfunction
 
-  function [15:0] crc_step(input [15:0] c, input x, input [4:0] w, input [15:0] poly);
-    reg [15:0] m, t;
-    reg [4:0] wi;
-    reg fb;
+  // All inputs are arguments: a function that reads module signals is not
+  // re-evaluated in simulation when only those signals change.
+  function [15:0] crc_step(input [15:0] c, input x, input [3:0] msb, input [15:0] m,
+                           input [15:0] poly_m);
+    reg [15:0] t;
     begin
-      m = mask16(w);
-      wi = w - 5'd1;
-      fb = x ^ c[wi[3:0]];
       t = (c << 1) & m;
-      crc_step = fb ? (t ^ (poly & m)) : t;
+      crc_step = (x ^ c[msb]) ? (t ^ poly_m) : t;
     end
   endfunction
+
+  // Values derived from the configuration, registered. Configuration changes
+  // only while the engine is stopped, so the one-cycle lag is invisible, and
+  // the execute paths start at these flops instead of at subtractors, mask
+  // decoders and the high-fanout configuration registers.
+  reg [4:0]  out_bits_q, in_bits_q, ob_m1, ib_m1, cw_m1;
+  reg [15:0] m_out, m_in, m_crc, ins_in, poly_m, res_m;
+  always @(posedge clk) begin
+    out_bits_q <= out_bits;
+    in_bits_q  <= in_bits;
+    ob_m1  <= out_bits - 5'd1;
+    ib_m1  <= in_bits - 5'd1;
+    cw_m1  <= crc_w - 5'd1;
+    m_out  <= mask16(out_bits);
+    m_in   <= mask16(in_bits);
+    m_crc  <= mask16(crc_w);
+    ins_in <= 16'h0001 << (in_bits - 5'd1);
+    poly_m <= cfg_poly & mask16(crc_w);
+    res_m  <= cfg_res & mask16(crc_w);
+  end
 
   // ------------------------------------------------------------ state
   reg        fetching;
@@ -136,15 +154,12 @@ module tre_engine (
   end
 
   // ------------------------------------------------------------ predicates
-  wire [4:0]  ob_m1  = out_bits - 5'd1;
-  wire [4:0]  ib_m1  = in_bits - 5'd1;
-  wire [4:0]  cw_m1  = crc_w - 5'd1;
   wire        tick   = t_run && (tc == 16'd0);
   wire        s_bit  = out_msb ? osr[ob_m1[3:0]] : osr[0];
   wire        i_bit  = in_msb ? isr[0] : isr[ib_m1[3:0]];
   wire        a_bit  = crc[cw_m1[3:0]];
-  wire        osre   = (oc == out_bits);
-  wire        isrf   = (ic == in_bits);
+  wire        osre   = (oc == out_bits_q);
+  wire        isrf   = (ic == in_bits_q);
   wire [47:0] pbase = {
       lv ^ prev,                 // 0x28 edge
       ~lv & prev,                // 0x20 fall
@@ -167,7 +182,7 @@ module tre_engine (
       lut_out[n] = lw[li];
     end
   end
-  wire        crcm = ((crc & mask16(crc_w)) == (cfg_res & mask16(crc_w)));
+  wire        crcm = ((crc & m_crc) == res_m);
   wire        run_p = (rl >= rl_len);
   wire [63:0] P = {10'd0, run_p, crcm, lut_out, pbase};
 
@@ -207,8 +222,8 @@ module tre_engine (
   reg        sv, x;
   wire [2:0] tmr_m1 = f_tmr - 3'd1;
 
-  function [15:0] load_osr_val(input [15:0] val, input [4:0] bits, input f);
-    load_osr_val = (val & mask16(bits)) | (f ? ~mask16(bits) : 16'h0000);
+  function [15:0] load_osr_val(input [15:0] val, input [15:0] m, input f);
+    load_osr_val = (val & m) | (f ? ~m : 16'h0000);
   endfunction
 
   function pin_val(input [2:0] src, input cur, input s, input a);
@@ -286,8 +301,8 @@ module tre_engine (
 
       // shifts
       if (executed && (f_op == OP_SHO || f_op == OP_SHX) && !autopull) begin
-        if (n_oc < out_bits) begin
-          if (acc_on && (crc_src == 2'd2 || crc_src == 2'd1)) n_crc = crc_step(n_crc, s_bit, crc_w, cfg_poly);
+        if (n_oc < out_bits_q) begin
+          if (acc_on && (crc_src == 2'd2 || crc_src == 2'd1)) n_crc = crc_step(n_crc, s_bit, cw_m1[3:0], m_crc, poly_m);
           if (rl_src_out) begin
             if (!rl_equal) n_rl = s_bit ? ((n_rl == 4'd15) ? 4'd15 : n_rl + 4'd1) : 4'd0;
             else begin
@@ -304,10 +319,10 @@ module tre_engine (
         x = lv[f_a];
         if (isrf) n_rxo = 1'b1;
         else begin
-          if (in_msb) n_isr = {n_isr[14:0], x} & mask16(in_bits);
-          else n_isr = ((n_isr >> 1) | ({15'd0, x} << (in_bits - 5'd1))) & mask16(in_bits);
+          if (in_msb) n_isr = {n_isr[14:0], x} & m_in;
+          else n_isr = ((n_isr >> 1) | (x ? ins_in : 16'h0000)) & m_in;
           n_ic = n_ic + 5'd1;
-          if (acc_on && (crc_src == 2'd2 || crc_src == 2'd0)) n_crc = crc_step(n_crc, x, crc_w, cfg_poly);
+          if (acc_on && (crc_src == 2'd2 || crc_src == 2'd0)) n_crc = crc_step(n_crc, x, cw_m1[3:0], m_crc, poly_m);
           if (!rl_src_out) begin
             if (!rl_equal) n_rl = x ? ((n_rl == 4'd15) ? 4'd15 : n_rl + 4'd1) : 4'd0;
             else begin
@@ -320,13 +335,13 @@ module tre_engine (
       if (executed && f_op == OP_PULL && !autopull) begin
         if (txe) n_txu = 1'b1;
         else begin
-          n_osr = load_osr_val(tx_head, out_bits, fill);
+          n_osr = load_osr_val(tx_head, m_out, fill);
           n_oc = 5'd0;
           tx_pop = 1'b1;
         end
       end
       if (autopull) begin
-        n_osr = load_osr_val(tx_head, out_bits, fill);
+        n_osr = load_osr_val(tx_head, m_out, fill);
         n_oc = 5'd0;
         tx_pop = 1'b1;
       end
@@ -334,7 +349,7 @@ module tre_engine (
         if (rxf_full) n_rxo = 1'b1;
         else begin
           rx_push = 1'b1;
-          rx_data = in_msb ? n_isr : (n_isr >> (in_bits - n_ic));
+          rx_data = in_msb ? n_isr : (n_isr >> (in_bits_q - n_ic));
         end
         n_isr = 16'h0000;
         n_ic = 5'd0;
@@ -356,7 +371,7 @@ module tre_engine (
           OP_MOV: begin
             if (f_a < 3'd6) n_r[16*f_a +: 16] = bval;
             else if (f_a == 3'd6) begin n_isr = bval; n_ic = 5'd0; end
-            else begin n_osr = load_osr_val(bval, out_bits, fill); n_oc = 5'd0; end
+            else begin n_osr = load_osr_val(bval, m_out, fill); n_oc = 5'd0; end
           end
           OP_XOR, OP_AND, OP_DEC: begin
             if (f_op == OP_XOR) res = a_val ^ bval;
@@ -369,18 +384,18 @@ module tre_engine (
           end
           OP_MATCH: n_z = (((n_isr ^ n_r[16*f_a +: 16]) & bval) == 16'h0000);
           OP_CLR: begin
-            if (f_a == 3'd7) begin n_osr = fill ? 16'hFFFF : 16'h0000; n_oc = out_bits; end
+            if (f_a == 3'd7) begin n_osr = fill ? 16'hFFFF : 16'h0000; n_oc = out_bits_q; end
             else if (f_a == 3'd6) begin n_isr = 16'h0000; n_ic = 5'd0; end
             else n_r[16*f_a +: 16] = 16'h0000;
           end
           OP_ACC: begin
             case (f_a)
               3'd0: n_crc = 16'h0000;
-              3'd1: n_crc = mask16(crc_w);
-              3'd2: n_crc = n_crc ^ mask16(crc_w);
+              3'd1: n_crc = m_crc;
+              3'd2: n_crc = n_crc ^ m_crc;
               3'd3: n_accon = 1'b1;
               3'd4: n_accon = 1'b0;
-              3'd5: n_crc = (n_crc << 1) & mask16(crc_w);
+              3'd5: n_crc = (n_crc << 1) & m_crc;
               default: ;
             endcase
           end

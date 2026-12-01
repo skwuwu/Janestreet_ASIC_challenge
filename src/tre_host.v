@@ -34,14 +34,16 @@ module tre_host (
     output wire [31:0] cfg_crc,
     output wire [31:0] cfg_poly,
     output wire [31:0] cfg_res,
-    output wire [104:0] outsel,
+    output wire [17:0] cfg_irq,
+    output wire [119:0] outsel,
 
     input  wire [1:0]  enabled,
     input  wire [15:0] pc,
     input  wire [11:0] fifo_counts,
     input  wire [13:0] flags,
     input  wire [191:0] regs,
-    input  wire [31:0] rx_head
+    input  wire [31:0] rx_head,
+    input  wire        irq
 );
 
   localparam [15:0] ID = 16'h5452;
@@ -56,7 +58,8 @@ module tre_host (
   reg [12:0] crcc    [0:1];
   reg [15:0] polyc   [0:1];
   reg [15:0] resc    [0:1];
-  reg [6:0]  osel    [0:14];
+  reg [8:0]  irqc    [0:1];
+  reg [7:0]  osel    [0:14];
   reg        imem_err;
 
   genvar g;
@@ -69,6 +72,7 @@ module tre_host (
       assign cfg_crc[16*g +: 16]   = {3'd0, crcc[g]};
       assign cfg_poly[16*g +: 16]  = polyc[g];
       assign cfg_res[16*g +: 16]   = resc[g];
+      assign cfg_irq[9*g +: 9]     = irqc[g];
     end
     for (g = 0; g < 8; g = g + 1) begin : g_lut
       assign cfg_lut[16*g +: 16] = lutc[g];
@@ -77,7 +81,7 @@ module tre_host (
       assign cfg_vpin[9*g +: 9] = vpinc[g];
     end
     for (g = 0; g < 15; g = g + 1) begin : g_osel
-      assign outsel[7*g +: 7] = osel[g];
+      assign outsel[8*g +: 8] = osel[g];
     end
   endgenerate
 
@@ -127,8 +131,8 @@ module tre_host (
   always @* begin
     rd_g_w = 16'h0000;
     if (addr == 8'h00) rd_g_w = ID;
-    else if (addr == 8'h01) rd_g_w = {7'd0, imem_err, 6'd0, enabled};
-    else if (addr >= 8'h08 && addr <= 8'h16) rd_g_w = {9'd0, osel[w_oi[3:0]]};
+    else if (addr == 8'h01) rd_g_w = {6'd0, irq, imem_err, 6'd0, enabled};
+    else if (addr >= 8'h08 && addr <= 8'h16) rd_g_w = {8'd0, osel[w_oi[3:0]]};
   end
 
   generate
@@ -149,6 +153,7 @@ module tre_host (
           5'h13: v = polyc[g];
           5'h14: v = resc[g];
           5'h15, 5'h16, 5'h17, 5'h18, 5'h19, 5'h1A: v = regs[96*g + 16*w_ri[2:0] +: 16];
+          5'h1B: v = {7'd0, irqc[g]};
           default: v = 16'h0000;
         endcase
       end
@@ -192,11 +197,11 @@ module tre_host (
       rq_g <= 16'd0; rq_e0 <= 16'd0; rq_e1 <= 16'd0; rq_c <= 2'd0;
       for (i = 0; i < 2; i = i + 1) begin
         entry[i] <= 8'd0; shiftc[i] <= 16'd0; trapc[i] <= 16'd0; resyncc[i] <= 7'd0;
-        crcc[i] <= 13'd0; polyc[i] <= 16'd0; resc[i] <= 16'd0;
+        crcc[i] <= 13'd0; polyc[i] <= 16'd0; resc[i] <= 16'd0; irqc[i] <= 9'd0;
       end
       for (i = 0; i < 8; i = i + 1) lutc[i] <= 16'd0;
       for (i = 0; i < 16; i = i + 1) vpinc[i] <= 9'd0;
-      for (i = 0; i < 15; i = i + 1) osel[i] <= 7'd0;
+      for (i = 0; i < 15; i = i + 1) osel[i] <= 8'd0;
     end else begin
       sck_q <= sck;
       if (csn) begin
@@ -256,7 +261,7 @@ module tre_host (
                   else begin
                     ph <= 3'd0;
                     addr <= addr + 8'd1;
-                    if (addr >= 8'h08 && addr <= 8'h16) osel[w_oi[3:0]] <= bq[6:0];
+                    if (addr >= 8'h08 && addr <= 8'h16) osel[w_oi[3:0]] <= bq;
                     else if (w_eng) begin
                       case (w_o)
                         5'h00: entry[w_e] <= bq;
@@ -269,6 +274,7 @@ module tre_host (
                         5'h12: crcc[w_e] <= {data_hi[4:0], bq};
                         5'h13: polyc[w_e] <= {data_hi, bq};
                         5'h14: resc[w_e] <= {data_hi, bq};
+                        5'h1B: irqc[w_e] <= {data_hi[0], bq};
                         default: ;
                       endcase
                     end

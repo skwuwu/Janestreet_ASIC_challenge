@@ -21,7 +21,7 @@ def ebase(e):
 
 
 def config_words(cfg):
-    """Register image of an assembled EngineConfig, from offset 0x03 up to R5."""
+    """Register image of an assembled EngineConfig, from offset 0x03 up to the IRQ mask."""
     words = [
         cfg.out_bits | cfg.out_msb << 5 | cfg.fill << 6 | cfg.autopull << 7
         | cfg.in_bits << 8 | cfg.in_msb << 13 | cfg.autopush << 14,
@@ -36,6 +36,7 @@ def config_words(cfg):
                  | (cfg.rl_mode == "equal") << 8 | cfg.rl_len << 9)
     words += [cfg.crc_poly & 0xFFFF, cfg.crc_residue & 0xFFFF]
     words += [r & 0xFFFF for r in cfg.regs]
+    words.append(cfg.irq_mask)
     return words
 
 
@@ -232,7 +233,7 @@ class RtlBoard(Board):
     def _events(self):
         h = self.top.u_host
         ev = {"ctrl": int(h.ctrl_we.value), "push": int(h.push.value), "pop": int(h.pop.value),
-              "reg": int(h.reg_we.value)}
+              "reg": int(h.reg_we.value), "fclr": int(h.flag_clr.value)}
         if ev["ctrl"]:
             ev["run"], ev["restart"] = int(h.ctrl_run.value), int(h.ctrl_restart.value)
         if ev["push"]:
@@ -255,6 +256,9 @@ class RtlBoard(Board):
                 w = m.pop(e)
                 if w != ev["heads"][e]:
                     raise AssertionError(f"t={self.t}: engine {e} pop RTL={ev['heads'][e]:#06x} model={w}")
+            fclr = ev["fclr"] >> (7 * e) & 0x7F
+            if fclr:
+                m.clear_flags(e, fclr)
             if ev["reg"] & bit and ev["reg_idx"] < 6:
                 m.set_reg(e, ev["reg_idx"], ev["reg_data"])
             if ev["ctrl"]:
@@ -289,7 +293,10 @@ class RtlBoard(Board):
         await self.host_do(write_regs(ebase(e), [cfg.entry]))
         await self.host_do(write_regs(ebase(e) + 0x03, config_words(cfg)))
         for phys, (vpin, inv) in cfg.outputs.items():
-            sel = 1 | int(inv) << 1 | e << 2 | vpin << 4
+            if vpin == "irq":
+                sel = 1 | int(inv) << 1 | 1 << 7
+            else:
+                sel = 1 | int(inv) << 1 | e << 2 | vpin << 4
             await self.host_do(write_regs(0x08 + PHYS_OUT[phys], [sel]))
 
     async def load_all(self, settle=30):
