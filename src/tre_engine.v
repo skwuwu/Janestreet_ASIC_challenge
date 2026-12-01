@@ -515,4 +515,9 @@ module tre_engine (
     end
   end
 
+`ifdef FORMAL
+  // Formal properties (formal/), not part of synthesis.
+`include "tre_engine_props.vh"
+`endif
+
 endmodule

@@ -1,0 +1,27 @@
+name: formal
+on: [push, workflow_dispatch]
+jobs:
+  formal:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Install OSS CAD Suite
+        uses: YosysHQ/setup-oss-cad-suite@v3
+
+      - name: Engine FIFOs (k-induction proof and cover)
+        run: cd formal && sby -f fifo.sby prove cover
+
+      - name: SPI host interface (k-induction proof and cover)
+        run: cd formal && sby -f host.sby prove cover
+
+      - name: Upload formal results
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: formal-results
+          path: |
+            formal/*/logfile.txt
+            formal/*/status
+            formal/*/engine_*/trace*.vcd

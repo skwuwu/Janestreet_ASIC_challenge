@@ -1,0 +1,22 @@
+# SPI host interface: deserializer, strobes, command boundaries and
+# configuration writes for any CSN/SCK/MOSI sequence.
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 6
+cover: mode cover
+cover: depth 80
+
+[engines]
+smtbmc yices
+
+[script]
+read -formal -DFORMAL tre_host.v
+prep -top tre_host
+
+[files]
+../src/tre_host.v
+tre_host_props.vh

@@ -1,0 +1,22 @@
+# Engine FIFOs: occupancy, flags and word order for every program,
+# configuration and host behavior (all engine inputs are free).
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 8
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc yices
+
+[script]
+read -formal -DFORMAL tre_engine.v
+prep -top tre_engine
+
+[files]
+../src/tre_engine.v
+tre_engine_props.vh

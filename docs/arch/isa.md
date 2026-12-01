@@ -4,7 +4,8 @@ Status: the encoding in sections 5–8 is frozen. The golden model
 (`sw/asm/model.py`) runs every acceptance program in section 12 in simulation;
 the pytest suite is in `sw/tests`. The RTL (`src/`) matches the golden model
 cycle by cycle in the cocotb suite (`test/`) and closes 60 MHz timing in all
-three signoff corners (section 10).
+three signoff corners (section 10). The engine FIFOs and the SPI host interface
+are proven with SymbiYosys for every input sequence (`formal/README.md`).
 
 Changes from v0.4:
 

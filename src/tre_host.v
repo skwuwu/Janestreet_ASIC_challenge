@@ -324,4 +324,9 @@ module tre_host (
     end
   end
 
+`ifdef FORMAL
+  // Formal properties (formal/), not part of synthesis.
+`include "tre_host_props.vh"
+`endif
+
 endmodule
