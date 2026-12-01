@@ -11,8 +11,10 @@ from sw.asm.asm import assemble
 from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, I2cTargetPeer,
                               OneWireDevicePeer, can_host_words,
                               SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
-                              uart_decode)
+                              uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
+                              usb_host_words, usb_pid, usb_token)
 from sw.tests.test_swd import CONNECT, decode_read, request
+from sw.tests.test_usb import rx_words
 from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case, row_coverage
 from sw.asm import isa
 from tre_tb import HostAgent, ebase, make_board, read_regs, words_from, write_regs
@@ -202,6 +204,30 @@ async def test_can(dut):
     assert peer.sent == [(0x123, True)]
     assert agent.drains[0] == [0x123 << 1, 2, 0xA5, 0x00, 0x8021, 0x8001]
     assert peer.received == [(0x456, 0, [0xFF, 0x0F], True)]
+
+
+
+@cocotb.test(skip=GL)
+async def test_usb(dut):
+    """Low-speed USB: an IN token and a data packet out, a data packet back."""
+    bit = 40    # 1.5 Mbit/s at 60 MHz
+    b = await make_board(dut, [program("usb_ls.s", BIT=bit)])
+    b.pulls = {"uio0": 0, "uio1": 1}
+    await b.load_all()
+    await b.start()
+    reply = usb_data(USB_DATA1, [0x12, 0x01, 0x10])
+    peer = b.add(UsbLsPeer(bit))
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    agent.feed(0, usb_host_words(usb_token(USB_IN, 1, 0)) +
+               usb_host_words([usb_pid(USB_DATA0), 0x80, 0x06, 0x00, 0x01, 0xFF], crc16=True))
+    await b.run(until=lambda: agent.drains[0].count(0x8080) == 2, limit=100_000)
+    peer.queue.append(reply)
+    await b.run(until=lambda: 0x8001 in agent.drains[0], limit=100_000)
+    await b.run(5 * bit)
+    assert peer.errors == [] and peer.jitter == 0
+    assert peer.received == [usb_token(USB_IN, 1, 0), usb_data(USB_DATA0, [0x80, 0x06, 0x00, 0x01, 0xFF])]
+    assert agent.drains[0] == [0x8080, 0x8080] + rx_words(reply, 0x8001)
 
 
 FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "3"))

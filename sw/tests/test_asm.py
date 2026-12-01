@@ -20,6 +20,7 @@ ROWS = {
     "onewire_ctrl.s": 20,
     "swd_host.s": 48,
     "can_node.s": 130,
+    "usb_ls.s": 94,
 }
 
 

@@ -26,6 +26,7 @@ class Board:
         self.peers = []
         self.od = set(open_drain)
         self.rise = rise
+        self.pulls = {}                 # pin -> level when nothing drives it
         self.drive = {}
         self.level = {p: (1 if p in self.od else 0) for p in PINS}
         self._released = {p: 0 for p in self.od}
@@ -69,6 +70,8 @@ class Board:
                 if chip is not None and peer is not None and chip != peer:
                     raise AssertionError(f"t={self.t}: contention on {name}")
                 v = chip if chip is not None else peer
+                if v is None:
+                    v = self.pulls.get(name)
                 if v is not None:
                     self.level[name] = v
 
@@ -911,6 +914,161 @@ class CanNodePeer:
 
 
 # ---------------------------------------------------------------- host
+
+
+# ---------------------------------------------------------------- low-speed USB
+USB_ACK, USB_NAK, USB_IN, USB_OUT, USB_SETUP, USB_DATA0, USB_DATA1 = 0x2, 0xA, 0x9, 0x1, 0xD, 0x3, 0xB
+USB_J, USB_K, USB_SE0 = (0, 1), (1, 0), (0, 0)    # (D+, D-) at low speed
+
+
+def usb_pid(pid):
+    return pid | ((~pid & 0xF) << 4)
+
+
+def usb_crc5(value, nbits=11):
+    """Reflected CRC5 of a token's address and endpoint, inverted."""
+    crc = 0x1F
+    for i in range(nbits):
+        crc = (crc >> 1) ^ 0x14 if (crc ^ (value >> i)) & 1 else crc >> 1
+    return crc ^ 0x1F
+
+
+def usb_crc16(data):
+    """Reflected CRC16 of a data payload, inverted; sent low byte first."""
+    crc = 0xFFFF
+    for byte in data:
+        for i in range(8):
+            crc = (crc >> 1) ^ 0xA001 if (crc ^ (byte >> i)) & 1 else crc >> 1
+    return crc ^ 0xFFFF
+
+
+def usb_token(pid, addr, endp):
+    v = addr | endp << 7
+    return [usb_pid(pid), v & 0xFF, (v >> 8) | usb_crc5(v) << 3]
+
+
+def usb_data(pid, data):
+    c = usb_crc16(data)
+    return [usb_pid(pid)] + list(data) + [c & 0xFF, c >> 8]
+
+
+def usb_host_words(packet, crc16=False):
+    """TX FIFO words for programs/usb_ls.s. With crc16, `packet` is the PID and
+    payload and the firmware appends the CRC16."""
+    words = [(len(packet) - 1) * 8 | (0x80 if crc16 else 0)]
+    for i in range(0, len(packet), 2):
+        words.append(packet[i] | (packet[i + 1] << 8 if i + 1 < len(packet) else 0))
+    return words
+
+
+def usb_line(packet):
+    """Line states for one packet: SYNC, NRZI with bit stuffing, EOP."""
+    bits = [0] * 7 + [1]
+    for byte in packet:
+        bits += [(byte >> i) & 1 for i in range(8)]
+    state, ones, out = USB_J, 0, []
+    for b in bits:
+        for x in ([b, 0] if b and ones == 5 else [b]):
+            if not x:
+                state = USB_K if state == USB_J else USB_J
+            out.append(state)
+        ones = 0 if not b or ones == 5 else ones + 1
+    return out + [USB_SE0, USB_SE0, USB_J]
+
+
+class UsbLsPeer:
+    """Low-speed USB node on D+ (uio0) and D- (uio1), packet level.
+
+    Sends queued packets with bit time `bit` (a float models clock offset)
+    after the bus has been idle for `gap` bits. Receives by recovering the
+    clock from transitions, decoding NRZI, removing stuff bits and checking
+    the stuff rule, the SYNC byte and the EOP. Records every edge time of a
+    received packet so tests can check the sender's bit timing.
+    """
+
+    def __init__(self, bit, packets=(), gap=4, dp="uio0", dm="uio1"):
+        self.bit, self.gap, self.dp, self.dm = bit, gap, dp, dm
+        self.queue = [list(p) for p in packets]
+        self.board = None
+        self.t = 0
+        self.idle = 0                   # cycles of J seen
+        self.tx = None                  # (start cycle, line states)
+        self.rx = None
+        self.received, self.errors, self.sent = [], [], []
+
+    def _line(self):
+        return self.board.level[self.dp], self.board.level[self.dm]
+
+    def tick(self):
+        self.t += 1
+        brd = self.board
+        if self.tx is not None:
+            start, states = self.tx
+            i = int((self.t - start) / self.bit)
+            if i < len(states):
+                brd.drive[self.dp], brd.drive[self.dm] = states[i]
+                return
+            brd.drive[self.dp] = brd.drive[self.dm] = None
+            self.sent.append(self.tx_packet)
+            self.tx = None
+            self.idle = 0
+            return
+        line = self._line()
+        if self.rx is None:
+            if line == USB_J:
+                self.idle += 1
+                if self.queue and self.idle >= self.gap * self.bit:
+                    self.tx_packet = self.queue.pop(0)
+                    self.tx = (self.t, usb_line(self.tx_packet))
+                    brd.drive[self.dp], brd.drive[self.dm] = USB_J
+                return
+            if line == USB_K and self.idle >= self.bit:
+                self.rx = {"prev": USB_J, "last": line, "next": self.t + self.bit / 2,
+                           "bits": [], "ones": 0, "edges": [self.t], "se0": 0}
+            self.idle = 0
+            return
+        r = self.rx
+        if line != r["last"]:
+            r["edges"].append(self.t)
+            r["last"] = line
+            if line != USB_SE0:
+                r["next"] = self.t + self.bit / 2
+        if line == USB_J and self.t - r["edges"][-1] > 8 * self.bit:
+            self.rx = None              # no transitions for 8 bits: noise, not a packet
+            return
+        if self.t < r["next"]:
+            return
+        r["next"] += self.bit
+        if line == USB_SE0:
+            r["se0"] += 1
+            return
+        if r["se0"]:
+            self._finish(r, line)
+            return
+        b = int(line == r["prev"])
+        r["prev"] = line
+        if r["ones"] == 6:
+            if b:
+                self.errors.append(f"t={self.t}: missing stuff bit")
+            r["ones"] = 0
+            return
+        r["ones"] = r["ones"] + 1 if b else 0
+        r["bits"].append(b)
+
+    def _finish(self, r, line):
+        self.rx = None
+        self.idle = 0
+        bits = r["bits"]
+        if r["se0"] != 2 or line != USB_J:
+            self.errors.append(f"t={self.t}: EOP SE0 for {r['se0']} bits, then {line}")
+        if len(bits) % 8 or bits[:8] != [0] * 7 + [1]:
+            self.errors.append(f"t={self.t}: {len(bits)} bits, SYNC {bits[:8]}")
+            return
+        data = [sum(bits[i + j] << j for j in range(8)) for i in range(8, len(bits), 8)]
+        self.received.append(data)
+        e = r["edges"]
+        late = [round((x - e[0]) - round((x - e[0]) / self.bit) * self.bit, 2) for x in e]
+        self.jitter = max(abs(x) for x in late)
 
 
 class HostFeeder:
