@@ -495,10 +495,12 @@ CMOS5L flow, LibreLane, 8x4 tiles, 16.66 ns clock):
 
 | Item | Result |
 |---|---|
-| Setup worst slack, slow / typ / fast | +0.96 / +6.70 / +10.11 ns |
-| Hold worst slack | +0.11 ns |
-| Routing DRC, LVS, antenna | 0 errors, match, 0 violations |
-| Standard cells, utilization | 21.1K cells, 28.8 % (placement density target 33 %) |
+| Setup worst slack, slow / typ / fast | +0.79 / +6.81 / +10.32 ns |
+| Hold worst slack | +0.07 ns |
+| Routing DRC, LVS | 0 errors, match |
+| Antenna | 2 nets above the ratio limit (1.07 and 1.75, Metal2 into hold buffers) |
+| Max slew / capacitance / fanout checks | 2 / 4 / 1 pins (SRAM pins and one clock buffer) |
+| Standard cells, utilization | 22.7K cells, 32.9 % (placement density target 33 %) |
 
 The critical paths turned out not to be the SRAM fetch path but the
 execute path: quasi-static configuration (shift and LUT configuration) through the
@@ -510,6 +512,20 @@ placement-time setup margin. The placement-time timing estimate was 7 ns
 optimistic for the slow corner, and the margin covers that gap. The slow corner
 keeps only 0.96 ns of slack, so every feature added to the datapath needs a new
 signoff run.
+
+The v0.5 round (IRQ) then registered every value derived from the
+configuration (bit-count compares, masks, the LSB-first insert position, CRC
+index, masked polynomial and residue). The configuration paths moved from
++0.88 ns to +6.8 ns. The worst path is now the fetch-execute path the estimate
+above describes: `A_DOUT` (5.5 ns), the predicate select, and the `executed`
+fanout into the register write enables, at +0.79 ns. Per-macro IMEM write
+registers and wider repair margins took the electrical check violations from
+20 / 18 / 120 (slew / capacitance / fanout) to 2 / 4 / 1.
+
+Two antenna violations remain after detailed routing, where repair stalls on
+two long Metal2 nets. Heuristic diode insertion before routing removes them but
+inserts about 24K diodes and fails slow-corner setup by 0.61 ns, so the
+signoff configuration keeps the two violations. Tiny Tapeout precheck passes.
 
 ## 11. Host interface
 
