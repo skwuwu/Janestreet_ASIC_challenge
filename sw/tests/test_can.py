@@ -1,14 +1,20 @@
 """CAN 2.0A node (programs/can_node.s) against reference nodes on a wired-AND bus."""
 
-from sw.tests.harness import Board, CanBus, CanNodePeer, HostDrain, HostFeeder, can_host_words, program
+from sw.tests.harness import (Board, CanBus, CanNodePeer, HostDrain, HostFeeder, can_fields,
+                              can_host_words, can_stuff, program)
 
 BIT = 40
 RX_OK = 0x8021
-TX_OK, TX_LOST, TX_NAK = 0x8001, 0x8002, 0x8003
+TX_OK, TX_LOST, TX_NAK, TX_BERR = 0x8001, 0x8002, 0x8003, 0x8004
 
 
 def rx_words(ident, data=(), rtr=False):
     return [ident << 1 | int(rtr), len(data)] + ([] if rtr else list(data)) + [RX_OK]
+
+
+def parked_pc(b):
+    prog = program("can_node.s", BIT=BIT)
+    return prog.labels["fail"] + 1
 
 
 def board(nodes, tx_frames=(), delay=3):
@@ -57,7 +63,11 @@ def test_arbitration_loss_and_retry():
     # end of the first frame's intermission
     b.run(until=lambda: TX_LOST in drain.words or TX_OK in drain.words, limit=300_000)
     if TX_LOST in drain.words:
-        feeder.words += can_host_words(0x0F0, [0x33])
+        # the engine parked after the status word: restart it and queue again
+        b.run(5 * BIT)
+        assert b.sys.engines[0].pc == parked_pc(b)
+        feeder.words = can_host_words(0x0F0, [0x33])
+        b.sys.start(0)
     b.run(until=lambda: TX_OK in drain.words, limit=300_000)
     b.run(20 * BIT)
     got = [f[0] for f in listener.received]
@@ -76,7 +86,9 @@ def test_no_acknowledge():
 
 def test_arbitration_win():
     loser = CanNodePeer(BIT, frames=[(0x7F0, [0x44], False)])
-    b, _, _, drain = board([loser], [(0x00F, [0x55], False)])
+    b, bus, _, drain = board([], [(0x00F, [0x55], False)])
+    b.run(BIT // 4)                             # the loser's SOF lands in the chip's join window
+    bus.nodes.append(loser)
     b.run(until=lambda: loser.sent, limit=300_000)
     b.run(20 * BIT)
     assert loser.lost == 1                       # both started together; 0x00F wins
@@ -92,3 +104,39 @@ def test_receive_heavy_stuffing():
     b.run(until=lambda: len(peer.sent) == 2, limit=300_000)
     b.run(20 * BIT)
     assert drain.words == rx_words(0x000, data) + rx_words(0x7FF, [0xFF])
+
+
+
+class Glitch:
+    """Forces the bus dominant from cycle `at` to `at + n` after it is added."""
+
+    def __init__(self, at, n):
+        self.at, self.n, self.cycle, self.tx = at, n, 0, 1
+
+    def step(self, bus):
+        self.cycle += 1
+        self.tx = 0 if self.at <= self.cycle < self.at + self.n else 1
+
+
+def test_bit_error_restart():
+    peer = CanNodePeer(BIT)
+    frame = (0x7FF, [0xFF, 0xF0], False)
+    bits = can_stuff(can_fields(*frame))
+    k = next(i for i in range(25, len(bits)) if bits[i])        # a recessive data bit
+    b, bus, feeder, drain = board([peer], [frame])
+    b.run(until=lambda: bus.trace and bus.trace[-1] == 0, limit=200_000)    # SOF on the bus
+    bus.nodes.append(Glitch(k * BIT + 5, BIT - 10))
+    b.run(until=lambda: drain.words, limit=200_000)
+    assert drain.words == [TX_BERR]
+    b.run(5 * BIT)
+    assert b.sys.engines[0].pc == parked_pc(b) and b.level["uo0"] == 1     # parked, recessive
+    # no error frames on this bus: the peer reads the rest of the broken frame
+    # as recessive bits; restart once it is idle again
+    b.run(until=lambda: peer.rx is None, limit=200_000)
+    assert peer.received == [] or not peer.received[-1][3]
+    feeder.words = can_host_words(*frame)
+    b.sys.start(0)
+    b.run(until=lambda: TX_OK in drain.words, limit=300_000)
+    b.run(20 * BIT)
+    assert drain.words == [TX_BERR, TX_OK]
+    assert peer.received[-1] == (0x7FF, 0, [0xFF, 0xF0], True)

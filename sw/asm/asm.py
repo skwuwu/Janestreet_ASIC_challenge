@@ -4,11 +4,12 @@ Row syntax:
     label:  [WAIT cond,] action, action, ... [-> target [if cond]]
 
 Directives (engine configuration, one per line):
-    .pin NAME VPIN PHYS [in|out|inout] [filter=N] [inv]
+    .pin NAME VPIN PHYS [in|out|inout] [filter=N] [inv] [oinv]
         Names virtual pin VPIN. PHYS is ui0-7, uo0-6 or uio0-7. Inputs select
         PHYS through the input crossbar; outputs route VPIN to PHYS through the
         output crossbar. Default direction: ui=in, uo=out, uio=inout.
-        inv inverts the input path. filter is the stability filter length.
+        inv inverts the input path, oinv the output path (the pad level after
+        reset or restart is then 1). filter is the stability filter length.
     .set NAME EXPR           constant, usable in expressions, immediates and pin sources;
                              a define passed to assemble() or -D overrides it
     .reg Rn EXPR             initial register value (host parameter)
@@ -201,7 +202,9 @@ class _Assembler:
             if direction in ("out", "inout"):
                 if phys not in isa.PHYS_OUT:
                     raise AsmError(f"{phys} is not an output", line)
-                cfg.outputs[phys] = (vpin, False)
+                cfg.outputs[phys] = (vpin, bool(opts.get("oinv")))
+            elif opts.get("oinv"):
+                raise AsmError("oinv needs an output pin", line)
             self.pins[name] = vpin
         elif d == ".reg":
             r = isa.REG_NAMES.get(args[0])
