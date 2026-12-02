@@ -318,7 +318,7 @@ io:     PULL                            ; the FIFOs move at about the host's rat
 STRESS_TXNS = int(os.environ.get("STRESS_TXNS", "400"))
 
 
-@cocotb.test()
+@cocotb.test(skip=GL)
 async def test_host_stress(dut):
     """Asynchronous host stress, compared with the golden model every cycle:
     SPI with random SCK half periods and CSN timing, transactions aborted mid-byte,
