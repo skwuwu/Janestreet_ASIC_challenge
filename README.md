@@ -24,7 +24,7 @@ source env.sh                       # Python venv and OSS CAD Suite
 python -m pytest sw/tests           # golden model: every program against a reference peer
 cd test && make -B                  # RTL in lockstep with the golden model, plus the fuzzer
 FUZZ_SEEDS=48 make -B COCOTB_TEST_FILTER=test_fuzz_lockstep   # longer fuzz campaign
-cd formal && sby -f fifo.sby prove cover && sby -f host.sby prove cover
+cd ../formal && sby -f fifo.sby prove cover && sby -f host.sby prove cover
 ```
 
 Programs are in `programs/`. The assembler and golden model are in `sw/asm/`.
