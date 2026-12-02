@@ -23,7 +23,7 @@ controller loads programs and exchanges data.
 | Execution | One 64-bit row per cycle: a wait condition, two pin actions, a timer action, a datapath op and a conditional branch |
 | Pins | 5 inputs, 7 outputs, 8 bidirectional (open-drain capable); any engine pin maps to any pad through crossbars |
 | Host | SPI mode 0 up to 5 MHz on 4 dedicated pins; per-engine 4-deep TX/RX FIFOs, status, IRQ output |
-| Signoff | 60 MHz in all three corners (slow +0.79 ns), DRC 0, LVS clean, precheck passes |
+| Signoff | 60 MHz in all three corners (setup +0.42 ns slow, hold +0.21 ns fast), DRC 0, LVS clean, 0 antenna violations, precheck passes |
 
 The ISA, register map and signoff details are in
 [`docs/arch/isa.md`](arch/isa.md).
@@ -94,10 +94,10 @@ Five layers, each with a different job. Every layer runs in CI on every push.
 ### Two engines
 
 The word format supports four engines (two engine-select bits in the crossbar,
-four shared `SIG` bits), and area is not the limit: the design uses 32.9 % of
+four shared `SIG` bits), and area is not the limit: the design uses 34.6 % of
 the tiles. Two engines were built because the other limits bind first:
 
-- **Timing.** Slow-corner setup slack is +0.79 ns. The worst path runs from an
+- **Timing.** Slow-corner setup slack is +0.42 ns. The worst path runs from an
   engine's SRAM output through the predicate select into the register write
   enables, and the shared structures grow with every engine: the `SIG`
   register, the output crossbar and the host read mux. Two more SRAM macros
@@ -112,22 +112,32 @@ the tiles. Two engines were built because the other limits bind first:
 Because the ISA already encodes four engines, a later build can add engines
 without changing the instruction format.
 
-### Two antenna violations accepted
+### Setup slack traded for hold margin and antenna repair
 
-After detailed routing, two Metal2 nets into hold-buffer inputs exceed the
-antenna ratio limit (reported ratios 1.07 and 1.75). Routing DRC and LVS are clean, and
-the Tiny Tapeout precheck passes. Two fixes were tried and rejected:
+The first signoff configuration closed with +0.79 ns of slow-corner setup
+slack, but only +0.07 ns of hold slack in the fast corner and two antenna
+violations: two Metal2 nets into hold-buffer inputs (reported ratios 1.07 and
+1.75). Three fixes were tried:
 
 - **Global-route antenna repair with more iterations and margin.** It
   produced an identical netlist. The violations appear only after detailed
   routing, and detailed-route repair stalls at two.
 - **Heuristic diode insertion before routing.** It removes the violations but
   inserts about 24K diodes (cells 22.7K to 46.7K), fails slow-corner setup by
-  0.61 ns and adds 2542 fanout violations.
+  0.61 ns and adds 2542 fanout violations. Rejected.
+- **Larger hold repair margins** (placement 0.1 to 0.2 ns, post-global-route
+  0.05 to 0.15 ns). Adopted. Hold slack rises to +0.21 ns, the antenna
+  violations go to 0 and the slew violations from 2 to 0. Slow-corner setup
+  slack drops to +0.42 ns.
 
-Antenna charging can damage the gate oxide of the two buffers it feeds. That
-risk is limited to two cells. The alternative was a chip that misses 60 MHz in
-the slow corner on every die, so the two violations stay and are documented.
+A hold violation fails at any clock frequency, and an antenna violation can
+damage a gate during fabrication, while setup slack only sets the margin at
+60 MHz in the slow corner. That is why the signoff configuration spends
+0.37 ns of setup slack on them.
+
+A second run added 8-word FIFOs (from 4) on top of these settings, which
+would double how long the host may fall behind. Slow-corner setup dropped to
++0.14 ns, too thin to keep, so the FIFOs stay at 4 words.
 
 ### CAN: no error frames
 

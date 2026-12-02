@@ -496,12 +496,12 @@ CMOS5L flow, LibreLane, 8x4 tiles, 16.66 ns clock):
 
 | Item | Result |
 |---|---|
-| Setup worst slack, slow / typ / fast | +0.79 / +6.81 / +10.32 ns |
-| Hold worst slack | +0.07 ns |
+| Setup worst slack, slow / typ / fast | +0.42 / +6.57 / +10.16 ns |
+| Hold worst slack, slow / typ / fast | +0.84 / +0.43 / +0.21 ns |
 | Routing DRC, LVS | 0 errors, match |
-| Antenna | 2 nets above the ratio limit (1.07 and 1.75, Metal2 into hold buffers) |
-| Max slew / capacitance / fanout checks | 2 / 4 / 1 pins (SRAM pins and one clock buffer) |
-| Standard cells, utilization | 22.7K cells, 32.9 % (placement density target 33 %) |
+| Antenna | 0 violations |
+| Max slew / capacitance / fanout checks | 0 / 5 / 1 pins |
+| Standard cells, utilization | 23.8K cells, 34.6 % (placement density target 33 %) |
 
 The critical paths turned out not to be the SRAM fetch path but the
 execute path: quasi-static configuration (shift and LUT configuration) through the
@@ -523,10 +523,14 @@ fanout into the register write enables, at +0.79 ns. Per-macro IMEM write
 registers and wider repair margins took the electrical check violations from
 20 / 18 / 120 (slew / capacitance / fanout) to 2 / 4 / 1.
 
-Two antenna violations remain after detailed routing, where repair stalls on
-two long Metal2 nets. Heuristic diode insertion before routing removes them but
-inserts about 24K diodes and fails slow-corner setup by 0.61 ns, so the
-signoff configuration keeps the two violations. Tiny Tapeout precheck passes.
+That configuration left two antenna violations after detailed routing, on
+two long Metal2 nets into hold buffers, and a hold slack of only +0.07 ns in
+the fast corner. Heuristic diode insertion before routing removed the
+violations but inserted about 24K diodes and failed slow-corner setup by
+0.61 ns. Raising the hold repair margins instead (placement 0.1 to 0.2 ns,
+post-global-route 0.05 to 0.15 ns) gave 0 antenna violations and +0.21 ns of
+hold slack, for 0.37 ns of slow-corner setup slack (+0.79 to +0.42 ns). The
+table above is that configuration. Tiny Tapeout precheck passes.
 
 ## 11. Host interface
 
