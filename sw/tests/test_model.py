@@ -367,7 +367,7 @@ def test_match_with_immediate_mask_and_dec_zero():
 def test_pull_on_empty_sets_underflow_and_push_on_full_sets_overflow():
     s = System([assemble("PULL\nl: PUSH -> l")])
     s.start()
-    for _ in range(10):
+    for _ in range(2 * isa.FIFO_DEPTH + 2):
         s.step()
     e = s.engines[0]
     assert e.hw_flags["tx_underflow"] == 1

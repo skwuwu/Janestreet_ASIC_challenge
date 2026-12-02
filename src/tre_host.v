@@ -39,7 +39,7 @@ module tre_host (
 
     input  wire [1:0]  enabled,
     input  wire [15:0] pc,
-    input  wire [11:0] fifo_counts,
+    input  wire [15:0] fifo_counts,
     input  wire [13:0] flags,
     input  wire [191:0] regs,
     input  wire [31:0] rx_head,
@@ -141,7 +141,7 @@ module tre_host (
       always @* begin
         case (w_o)
           5'h00: v = {8'd0, entry[g]};
-          5'h01: v = {1'b0, enabled[g], fifo_counts[6*g + 3 +: 3], fifo_counts[6*g +: 3], pc[8*g +: 8]};
+          5'h01: v = {fifo_counts[8*g +: 8], pc[8*g +: 8]};
           5'h02: v = {9'd0, flags[7*g +: 7]};
           5'h03: v = shiftc[g];
           5'h04: v = trapc[g];
@@ -229,8 +229,8 @@ module tre_host (
         if (fall && bitcnt != 3'd0) tx_sr <= {tx_sr[6:0], 1'b0};
         if (need_peek) begin
           need_peek <= 1'b0;
-          pend_pop <= (fifo_counts[6*ce + 3 +: 3] != 3'd0);
-          if (fifo_counts[6*ce + 3 +: 3] != 3'd0) begin
+          pend_pop <= (fifo_counts[8*ce + 4 +: 4] != 4'd0);
+          if (fifo_counts[8*ce + 4 +: 4] != 4'd0) begin
             tx_sr <= rx_head[16*ce + 8 +: 8];
             rd_lo <= rx_head[16*ce +: 8];
           end else begin

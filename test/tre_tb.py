@@ -9,6 +9,7 @@ from collections import deque
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 
+from sw.asm import isa
 from sw.tests.harness import Board, GenPeer
 
 PHYS_OUT = {**{f"uo{i}": i for i in range(7)}, **{f"uio{i}": 7 + i for i in range(8)}}
@@ -136,7 +137,7 @@ class HostAgent(GenPeer):
     def status(self, e):
         rx = yield from self.txn(read_regs(ebase(e) + 1, 1))
         s = words_from(rx, 2)[0]
-        return (s >> 8) & 7, (s >> 11) & 7
+        return (s >> 8) & 15, (s >> 12) & 15
 
     def proc(self):
         while True:
@@ -144,7 +145,7 @@ class HostAgent(GenPeer):
             for e, words in self.feeds.items():
                 if words:
                     tx_n, _ = yield from self.status(e)
-                    n = min(4 - tx_n, len(words))
+                    n = min(isa.FIFO_DEPTH - tx_n, len(words))
                     if n > 0:
                         yield from self.txn([0x10 + e] + w16(words[:n]))
                         del words[:n]

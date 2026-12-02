@@ -6,7 +6,7 @@ IMEM_ROWS = 256
 MAX_ENGINES = 4
 NUM_VPINS = 8
 NUM_REGS = 6
-FIFO_DEPTH = 4
+FIFO_DEPTH = 8
 WORD_MASK = 0xFFFF
 
 # name: (lsb, width)

@@ -22,7 +22,7 @@ controller loads programs and exchanges data.
 | Engines | 2, each with a 256 x 64-bit SRAM instruction memory |
 | Execution | One 64-bit row per cycle: a wait condition, two pin actions, a timer action, a datapath op and a conditional branch |
 | Pins | 5 inputs, 7 outputs, 8 bidirectional (open-drain capable); any engine pin maps to any pad through crossbars |
-| Host | SPI mode 0 up to 5 MHz on 4 dedicated pins; per-engine 4-deep TX/RX FIFOs, status, IRQ output |
+| Host | SPI mode 0 up to 5 MHz on 4 dedicated pins; per-engine 8-deep TX/RX FIFOs, status, IRQ output |
 | Signoff | 60 MHz in all three corners (slow +0.79 ns), DRC 0, LVS clean, precheck passes |
 
 The ISA, register map and signoff details are in

@@ -62,7 +62,7 @@ module tt_um_skwuwu_protocol_emu (
 
   wire [1:0]  enabled;
   wire [15:0] pc;
-  wire [11:0] fifo_counts;
+  wire [15:0] fifo_counts;
   wire [13:0] flags;
   wire [191:0] regs;
   wire [31:0] rx_head;
@@ -98,7 +98,7 @@ module tt_um_skwuwu_protocol_emu (
       .h_reg_we(reg_we[0]), .h_reg_idx(reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(flag_clr[6:0]),
       .h_push(push[0]), .h_push_data(push_data), .h_pop(pop[0]), .h_rx_head(rx_head[15:0]),
       .imem_addr(eng_addr[7:0]), .row(rows[63:0]),
-      .enabled(enabled[0]), .pc(pc[7:0]), .tx_count(fifo_counts[2:0]), .rx_count(fifo_counts[5:3]),
+      .enabled(enabled[0]), .pc(pc[7:0]), .tx_count(fifo_counts[3:0]), .rx_count(fifo_counts[7:4]),
       .flags_out(flags[6:0]), .regs(regs[95:0]), .out(out[7:0]), .oe(oe[7:0])
   );
 
@@ -112,7 +112,7 @@ module tt_um_skwuwu_protocol_emu (
       .h_reg_we(reg_we[1]), .h_reg_idx(reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(flag_clr[13:7]),
       .h_push(push[1]), .h_push_data(push_data), .h_pop(pop[1]), .h_rx_head(rx_head[31:16]),
       .imem_addr(eng_addr[15:8]), .row(rows[127:64]),
-      .enabled(enabled[1]), .pc(pc[15:8]), .tx_count(fifo_counts[8:6]), .rx_count(fifo_counts[11:9]),
+      .enabled(enabled[1]), .pc(pc[15:8]), .tx_count(fifo_counts[11:8]), .rx_count(fifo_counts[15:12]),
       .flags_out(flags[13:7]), .regs(regs[191:96]), .out(out[15:8]), .oe(oe[15:8])
   );
 
@@ -159,8 +159,8 @@ module tt_um_skwuwu_protocol_emu (
   generate
     for (g = 0; g < 2; g = g + 1) begin : g_irq
       assign eng_irq[g] = |(flags[7*g +: 7] & cfg_irq[9*g +: 7])
-                          | (cfg_irq[9*g + 7] & (fifo_counts[6*g + 3 +: 3] != 3'd0))
-                          | (cfg_irq[9*g + 8] & (fifo_counts[6*g +: 3] != 3'd4));
+                          | (cfg_irq[9*g + 7] & (fifo_counts[8*g + 4 +: 4] != 4'd0))
+                          | (cfg_irq[9*g + 8] & (fifo_counts[8*g +: 4] != 4'd8));
     end
   endgenerate
   always @(posedge clk) begin

@@ -392,7 +392,7 @@ RLB <- ~RLB` in equal mode. Examples: USB is ones mode with length 6, CAN is
 equal mode with length 5, and HDLC is ones mode with length 5.
 
 **FIFOs.** Each engine has one TX (host to engine) and one RX (engine to host)
-FIFO, 16 bits x 4 entries each.
+FIFO, 16 bits x 8 entries each.
 
 **Flags.** Each engine has `F0`–`F3` (set by firmware), TX underflow, RX
 overflow and a host-side flag for a push into a full TX FIFO. All are sticky,
@@ -552,7 +552,7 @@ ignore writes.
 | `0x01` | Global status | `[1:0]` running mask, `[8]` IMEM write error (sticky), `[9]` `IRQ` |
 | `0x08`–`0x16` | Output crossbar, physical pins `uo0`–`uo6`, `uio0`–`uio7` | `[0]` enable, `[1]` invert, `[3:2]` engine, `[6:4]` virtual pin, `[7]` drive `IRQ` instead (oe = 1) |
 | `E+0x00` | Entry row | `[7:0]` |
-| `E+0x01` | Engine status (read only) | `[7:0]` PC, `[10:8]` TX FIFO level, `[13:11]` RX FIFO level, `[14]` running |
+| `E+0x01` | Engine status (read only) | `[7:0]` PC, `[11:8]` TX FIFO level, `[15:12]` RX FIFO level (0–8; the running bit is in `0x01`) |
 | `E+0x02` | Flags, write 1 to clear | `[3:0]` `F0`–`F3`, `[4]` TX underflow, `[5]` RX overflow, `[6]` host push to a full TX FIFO |
 | `E+0x03` | Shift config | `[4:0]` out bits, `[5]` OSR MSB first, `[6]` fill, `[7]` autopull, `[12:8]` in bits, `[13]` ISR MSB first, `[14]` autopush |
 | `E+0x04` | Trap | `[5:0]` predicate, `[6]` enable, `[15:8]` vector row |
@@ -854,7 +854,7 @@ headroom.
 |---|---|---|
 | IMEM: 2 x `RM_IHPSG13_1P_256x64_c2_bm_bist` (784.48 x 118.78 µm each) | 0.186 mm² | 15.3 % |
 | Engine logic, ~2 x 480 flip-flops at ~52 µm² plus combinational (est. 2–3x) | ~0.15–0.2 mm² | ~12–16 % |
-| FIFOs (256 flip-flops), crossbars, host interface | ~0.05 mm² | ~4 % |
+| FIFOs (512 flip-flops), crossbars, host interface | ~0.05 mm² | ~4 % |
 | Total (estimate) | ~0.4–0.45 mm² | ~33–37 % |
 
 The engine logic is an estimate until synthesis. Area is not judged. The headroom

@@ -40,8 +40,8 @@ module tre_engine (
 
     output reg         enabled,
     output reg  [7:0]  pc,
-    output wire [2:0]  tx_count,
-    output wire [2:0]  rx_count,
+    output wire [3:0]  tx_count,
+    output wire [3:0]  rx_count,
     output wire [6:0]  flags_out,
     output reg  [95:0] regs,
     output reg  [7:0]  out,
@@ -116,10 +116,12 @@ module tre_engine (
   reg [7:0]  filt, prev;
   reg [31:0] fcnt;
 
-  reg [15:0] txf [0:3];
-  reg [15:0] rxf [0:3];
-  reg [1:0]  tx_rd, rx_rd;
-  reg [2:0]  tx_n, rx_n;
+  // FIFOs: 8 words each, a read pointer and an occupancy count (0..8).
+  localparam [3:0] FDEPTH = 4'd8;
+  reg [15:0] txf [0:7];
+  reg [15:0] rxf [0:7];
+  reg [2:0]  tx_rd, rx_rd;
+  reg [3:0]  tx_n, rx_n;
 
   assign tx_count  = tx_n;
   assign rx_count  = rx_n;
@@ -127,8 +129,8 @@ module tre_engine (
   assign flags_out = {hfull, rxo, txu, flags};
 
   wire [15:0] tx_head = txf[tx_rd];
-  wire        txe = (tx_n == 3'd0);
-  wire        rxf_full = (rx_n == 3'd4);
+  wire        txe = (tx_n == 4'd0);
+  wire        rxf_full = (rx_n == FDEPTH);
 
   // ------------------------------------------------------------ inputs
   // `pads` is the first synchronizer stage; the per-vpin select and invert
@@ -419,9 +421,9 @@ module tre_engine (
   assign imem_addr = n_pc;
 
   // ------------------------------------------------------------ registers
-  wire [2:0] tx_after_pop = tx_n - {2'd0, tx_pop};
-  wire host_push_ok = h_push && (tx_after_pop != 3'd4);
-  wire host_pop_ok  = h_pop && (rx_n != 3'd0);
+  wire [3:0] tx_after_pop = tx_n - {3'd0, tx_pop};
+  wire host_push_ok = h_push && (tx_after_pop != FDEPTH);
+  wire host_pop_ok  = h_pop && (rx_n != 4'd0);
   wire restart = ctrl_we && ctrl_restart;
   integer k;
 
@@ -477,10 +479,10 @@ module tre_engine (
       txu <= 1'b0;
       rxo <= 1'b0;
       hfull <= 1'b0;
-      tx_rd <= 2'd0;
-      tx_n <= 3'd0;
-      rx_rd <= 2'd0;
-      rx_n <= 3'd0;
+      tx_rd <= 3'd0;
+      tx_n <= 4'd0;
+      rx_rd <= 3'd0;
+      rx_n <= 4'd0;
     end else begin
       pc <= n_pc;
       fetching <= n_fetching;
@@ -505,13 +507,13 @@ module tre_engine (
       if (h_flag_clr[6]) hfull <= 1'b0;
       else if (h_push && !host_push_ok) hfull <= 1'b1;
 
-      if (tx_pop) tx_rd <= tx_rd + 2'd1;
-      if (host_push_ok) txf[tx_rd + tx_n[1:0]] <= h_push_data;
-      tx_n <= tx_n - {2'd0, tx_pop} + {2'd0, host_push_ok};
+      if (tx_pop) tx_rd <= tx_rd + 3'd1;
+      if (host_push_ok) txf[tx_rd + tx_n[2:0]] <= h_push_data;
+      tx_n <= tx_n - {3'd0, tx_pop} + {3'd0, host_push_ok};
 
-      if (rx_push) rxf[rx_rd + rx_n[1:0]] <= rx_data;
-      if (host_pop_ok) rx_rd <= rx_rd + 2'd1;
-      rx_n <= rx_n + {2'd0, rx_push} - {2'd0, host_pop_ok};
+      if (rx_push) rxf[rx_rd + rx_n[2:0]] <= rx_data;
+      if (host_pop_ok) rx_rd <= rx_rd + 3'd1;
+      rx_n <= rx_n + {3'd0, rx_push} - {3'd0, host_pop_ok};
     end
   end
 

@@ -177,7 +177,7 @@ class HostChaos(HostAgent):
             r = self.rng.random()
             if r < 0.35:
                 tx_n, _ = yield from self.status(e)
-                n = min(4 - tx_n, self.rng.randint(1, 3))
+                n = min(isa.FIFO_DEPTH - tx_n, self.rng.randint(1, 3))
                 if n > 0:
                     yield from self.txn([0x10 + e] + w16([self.rng.randint(0, 0xFFFF) for _ in range(n)]))
             elif r < 0.7:
@@ -206,7 +206,7 @@ async def check_state(board):
         status, flags = words_from(rx, 2)
         rx = await board.host_do(read_regs(ebase(e) + 0x15, isa.NUM_REGS))
         regs = words_from(rx, 2)
-        want_status = eng.pc | len(eng.txf) << 8 | len(eng.rxf) << 11 | int(eng.enabled) << 14
+        want_status = eng.pc | len(eng.txf) << 8 | len(eng.rxf) << 12
         want_flags = m.flags(e)
         got = (status, flags, regs)
         want = (want_status, want_flags, [r & 0xFFFF for r in eng.r])

@@ -12,7 +12,7 @@ clock from its own 256-row SRAM. A row holds:
 
 The hardware provides only protocol-agnostic primitives: bit timers, shift
 registers, a configurable CRC, a run-length counter (bit stuffing), condition
-LUTs, a trap, and 4-deep TX/RX FIFOs. An input crossbar (synchronizer, glitch
+LUTs, a trap, and 8-deep TX/RX FIFOs. An input crossbar (synchronizer, glitch
 filter, inversion) and an output crossbar (any engine pin to any pad, inversion)
 connect the engines to the pads.
 
