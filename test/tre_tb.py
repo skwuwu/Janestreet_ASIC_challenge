@@ -173,6 +173,56 @@ class ChipPins:
         return self.uio_out, self.uio_oe
 
 
+class Coverage:
+    """What the engines actually did, taken from the golden model each cycle
+    (the RTL matches it cycle by cycle): every predicate value that decided a
+    wait, a branch or a trap, every executed datapath op and timer action.
+    `progress[e]` is the last cycle engine e reached a new row or a new
+    predicate value; HostChaos restarts an engine that stops making progress."""
+
+    def __init__(self, n_eng):
+        self.decided = set()            # (role, predicate id, value)
+        self.ops, self.tmr = set(), set()
+        self.traps = 0
+        self.progress = [0] * n_eng
+        self.visited = [set() for _ in range(n_eng)]
+        self.steps = [-1] * n_eng
+
+    def track(self, model):
+        for e, eng in enumerate(model.engines):
+            last = getattr(eng, "last", None)
+            if last is None or eng.cycles == self.steps[e]:
+                continue                # not started, or stopped this cycle
+            self.steps[e] = eng.cycles
+            if eng.pc not in self.visited[e]:
+                self.visited[e].add(eng.pc)
+                self.progress[e] = model.cycle
+            for d in last.get("decided", ()):
+                if d not in self.decided:
+                    self.decided.add(d)
+                    self.progress[e] = model.cycle
+            if last.get("op") is not None:
+                self.ops.add(last["op"])
+                self.tmr.add(last["tmr"])
+            self.traps += last.get("trap", False)
+
+    def new_case(self):
+        self.visited = [set() for _ in self.visited]
+        self.steps = [-1] * len(self.steps)
+
+    def preds_both(self):
+        """Predicate ids seen deciding with both values (P_TRUE is constant)."""
+        vals = {}
+        for _, p, v in self.decided:
+            vals.setdefault(p, set()).add(v)
+        return sorted(p for p, v in vals.items() if len(v) == 2)
+
+
+# Union over every lockstep board in this run: the directed protocol tests and
+# the fuzzer together.
+SUITE_COVERAGE = Coverage(2)
+
+
 class RtlBoard(Board):
     def __init__(self, dut, programs, open_drain=(), rise=0):
         super().__init__(programs, open_drain, rise)
@@ -185,6 +235,7 @@ class RtlBoard(Board):
         self.on_step = None
         # the model starts fully configured; the chip only after load_all()
         self.compare = False
+        SUITE_COVERAGE.new_case()
         self.host = self.add(SpiHost())
         self.level["ui7"] = 1
         dut._log.info(f"golden-model lockstep: {'on' if self.lockstep else 'off (gate level)'}")
@@ -222,6 +273,8 @@ class RtlBoard(Board):
             self.model.ui_in, self.model.uio_in = ui, uio
             self.model.step()
             self._mirror(ev)
+            if self.compare:
+                SUITE_COVERAGE.track(self.model)
             if self.on_step:
                 self.on_step()
         for p in self.peers:

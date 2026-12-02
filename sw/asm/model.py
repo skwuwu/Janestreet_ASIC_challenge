@@ -177,6 +177,9 @@ class Engine:
         f = None
         next_pc = self.pc
         trap_taken = False
+        decided = []                    # (role, predicate id, value) evaluated this cycle
+        if c.trap_pred is not None and self.trap_armed and not self.fetching:
+            decided.append(("trap", c.trap_pred, P[c.trap_pred]))
         if self.fetching:
             self.fetching = False
         elif self.trap_armed and c.trap_pred is not None and P[c.trap_pred]:
@@ -185,10 +188,12 @@ class Engine:
             next_pc = c.trap_vec
         else:
             f = isa.decode(self.imem[self.pc])
+            decided.append(("wait", f["w_pred"], P[f["w_pred"]]))
             if P[f["w_pred"]] ^ f["w_inv"]:
                 executed = True
                 self.rows_executed += 1
                 take = P[f["br_pred"]] ^ f["br_inv"]
+                decided.append(("br", f["br_pred"], P[f["br_pred"]]))
                 next_pc = f["tgt"] if take else (self.pc + 1) % isa.IMEM_ROWS
 
         autopull = c.autopull and osre_pre and not tx_empty_pre
@@ -321,7 +326,8 @@ class Engine:
                     self.rl, self.rlb = 1, self.rlb ^ 1
 
         self.pc = next_pc
-        self.last = {"executed": executed, "trap": trap_taken}
+        self.last = {"executed": executed, "trap": trap_taken, "decided": decided,
+                     "op": f["dp_op"] if executed else None, "tmr": f["tmr"] if executed else None}
         return sig_set, sig_clr
 
 

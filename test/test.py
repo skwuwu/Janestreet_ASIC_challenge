@@ -17,9 +17,9 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_usb import rx_words
 from sw.tests.test_jtag import RESET_TO_IDLE, dr_scan, ir_scan
-from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case, row_coverage
+from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case
 from sw.asm import isa
-from tre_tb import HostAgent, ebase, make_board, read_regs, words_from, write_regs
+from tre_tb import SUITE_COVERAGE, Coverage, HostAgent, ebase, make_board, read_regs, words_from, write_regs
 
 GL = os.environ.get("GATES") == "yes"
 DATA = [0x55, 0xA3, 0x00, 0xFF]
@@ -294,16 +294,16 @@ async def test_irq(dut):
     assert words_from(mask, 2) == [0x081]
 
 
-FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "3"))
+FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "12"))
 FUZZ_SEED0 = int(os.environ.get("FUZZ_SEED0", "1"))
-FUZZ_CYCLES = int(os.environ.get("FUZZ_CYCLES", "4000"))
+FUZZ_CYCLES = int(os.environ.get("FUZZ_CYCLES", "8000"))
 
 
 @cocotb.test(skip=GL)
 async def test_fuzz_lockstep(dut):
     """Random programs, configuration, pad noise and host traffic, compared with
     the golden model every cycle; final engine state compared over the host."""
-    total = None
+    cov = Coverage(2)
     for seed in range(FUZZ_SEED0, FUZZ_SEED0 + FUZZ_SEEDS):
         rng, progs = random_case(seed)
         b = await make_board(dut, progs)
@@ -312,33 +312,34 @@ async def test_fuzz_lockstep(dut):
         noise = [f"ui{i}" for i in range(8) if f"ui{i}" not in HOST_PINS] + \
                 [f"uio{i}" for i in range(8) if f"uio{i}" not in driven]
         b.add(PadNoise(rng, noise))
-        visited = [set(), set()]
+        cov.new_case()
 
         irq = {"edges": 0, "last": 0}
         irq_pin = any(v == "irq" for p in progs for v, _ in p.config.outputs.values())
 
         def track():
-            for e, eng in enumerate(b.model.engines):
-                if eng.enabled:
-                    visited[e].add(eng.pc)
+            cov.track(b.model)
             irq["edges"] += b.model.irq != irq["last"]
             irq["last"] = b.model.irq
         b.on_step = track
         await b.start()
-        host = b.add(HostChaos(b.host, rng, len(progs), len(progs[0].words)))
+        cov.progress = [b.model.cycle] * 2
+        host = b.add(HostChaos(b.host, rng, len(progs), len(progs[0].words), cov))
         await b.run(FUZZ_CYCLES)
         host.stop()
         await b.run(until=lambda: host.quiet and b.host.idle, limit=100_000)
         await b.host_do([0x04, 0x00, 0x00])
         await check_state(b)
-        cov = row_coverage(progs, visited)
-        total = cov if total is None else total + cov
         dut._log.info(f"seed {seed}: IRQ {'on a pin' if irq_pin else 'unrouted'}, "
                       f"{irq['edges']} IRQ edges")
-        dut._log.info(f"seed {seed}: rows visited {[len(v) for v in visited]}, "
-                      f"ops {sorted(k[1] for k in cov if k[0] == 'op')}")
-    ops = sorted(k[1] for k in total if k[0] == "op")
-    preds = sorted({k[1] for k in total if k[0] in ("wait", "br")})
-    dut._log.info(f"coverage over {FUZZ_SEEDS} seeds: {len(ops)}/16 datapath ops, "
-                  f"{len(preds)}/{isa.P_LAST_DEFINED + 1} predicate ids, "
-                  f"timer actions {sorted(k[1] for k in total if k[0] == 'tmr')}")
+        dut._log.info(f"seed {seed}: rows visited {[len(v) for v in cov.visited]}, "
+                      f"{host.kicks} restarts")
+    both = cov.preds_both()
+    missing = [hex(p) for p in range(1, isa.P_LAST_DEFINED + 1) if p not in both]
+    dut._log.info(f"coverage over {FUZZ_SEEDS} seeds: {len(cov.ops)}/16 datapath ops executed, "
+                  f"{len(both)}/{isa.P_LAST_DEFINED} predicates decided both ways "
+                  f"(missing {missing}), timer actions {sorted(cov.tmr)}, {cov.traps} traps taken")
+    suite = SUITE_COVERAGE.preds_both()
+    dut._log.info(f"coverage over all lockstep tests in this run: {len(SUITE_COVERAGE.ops)}/16 ops, "
+                  f"{len(suite)}/{isa.P_LAST_DEFINED} predicates decided both ways (missing "
+                  f"{[hex(p) for p in range(1, isa.P_LAST_DEFINED + 1) if p not in suite]})")
