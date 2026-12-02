@@ -77,6 +77,24 @@ Five layers, each with a different job. Every layer runs in CI on every push.
    At the end, the engine state is read back through the host and compared.
    The fuzzer has found a real RTL/model mismatch (the host read mux) and
    catches injected faults that the directed tests miss.
+
+   Coverage counts what the engines actually did, not which rows exist:
+
+   - every datapath op that executed;
+   - every predicate that decided a wait, a branch or a trap with the value
+     0 and with the value 1 (53 predicates; `TRUE` is constant).
+
+   The generator keeps random programs moving: waits mostly on pins that see
+   noise, branches mostly forward, and the host restarts an engine that
+   stops making progress.
+
+   | Run | Ops | Predicates decided both ways |
+   |---|---|---|
+   | CI, full suite (directed tests + 12 fuzz seeds) | 16/16 | 50/53 |
+   | 48 fuzz seeds alone | 16/16 | 52/53 |
+   | Both together | 16/16 | 53/53 |
+
+   Every timer action ran, and traps were taken.
 4. **Formal proofs** (`formal/`, SymbiYosys k-induction). The engine FIFOs and
    the SPI host interface are proven for every input sequence:
    - no overflow or underflow, and word order and integrity;
@@ -194,3 +212,4 @@ transmit edges stay exactly on the bit grid).
 | `test/` | cocotb RTL/gate-level tests and the fuzzer |
 | `formal/` | SymbiYosys proofs |
 | `docs/arch/isa.md` | ISA, host interface, timing and signoff |
+| `docs/arch/roadmap.md` | Proposed next step: pipelined engine, wider host register map |

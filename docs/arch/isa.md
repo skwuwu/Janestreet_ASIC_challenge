@@ -500,7 +500,7 @@ CMOS5L flow, LibreLane, 8x4 tiles, 16.66 ns clock):
 | Hold worst slack, slow / typ / fast | +0.84 / +0.43 / +0.21 ns |
 | Routing DRC, LVS | 0 errors, match |
 | Antenna | 0 violations |
-| Max slew / capacitance / fanout checks | 0 / 5 / 1 pins |
+| Max slew / capacitance / fanout checks | 0 / 5 / 1 pins (listed below) |
 | Standard cells, utilization | 23.8K cells, 34.6 % (placement density target 33 %) |
 
 The critical paths turned out not to be the SRAM fetch path but the
@@ -531,6 +531,35 @@ violations but inserted about 24K diodes and failed slow-corner setup by
 post-global-route 0.05 to 0.15 ns) gave 0 antenna violations and +0.21 ns of
 hold slack, for 0.37 ns of slow-corner setup slack (+0.79 to +0.42 ns). The
 table above is that configuration. Tiny Tapeout precheck passes.
+
+**Remaining electrical check violations** (post-route STA, the same in all
+three corners):
+
+| Check | Pin | Value / limit | What drives it |
+|---|---|---|---|
+| Max capacitance | `u_imem0` `A_DOUT[38]` | 0.0730 / 0.064 pF (+14 %) | pin slot A target (out/oe) |
+| Max capacitance | `u_imem1` `A_DOUT[10]` | 0.0681 / 0.064 pF (+6 %) | branch predicate bit 2 |
+| Max capacitance | `u_imem1` `A_DOUT[1]` | 0.0681 / 0.064 pF (+6 %) | branch target bit 1 |
+| Max capacitance | `u_imem1` `A_DOUT[40]` | 0.0652 / 0.064 pF (+2 %) | pin slot A pin bit 1 |
+| Max capacitance | `u_imem1` `A_DOUT[0]` | 0.0644 / 0.064 pF (+0.6 %) | branch target bit 0 |
+| Max fanout | resizer buffer `place4542` | 9 / 8 | a data net |
+
+Silicon risk is low:
+
+- **What the limit means.** 0.064 pF is the largest load in the SRAM macro's
+  timing characterization. Above it, STA extrapolates the clock-to-output
+  delay. Unlike an antenna violation, there is no damage mechanism.
+- **How large the error can be.** Fitting the reported `A_DOUT` delays against
+  their loads gives about 1.9 ns/pF in the slow corner and 0.7 ns/pF in the
+  fast corner. The worst excess, 0.0096 pF, adds about 0.02 ns, which is 5 % of
+  the 0.42 ns setup slack even if the extrapolation is off by a factor of two.
+- **Where the pins sit.** None of the 1000 worst setup paths (slack +0.42 to
+  +8.0 ns) or the 1000 worst hold paths in any corner goes through these five
+  pins. The branch target bits feed only the next-address mux, which is short.
+- **Slew.** There are no max-slew violations, so the signals these pins drive
+  still have edges within the library limits.
+- **The fanout violation** is one over the flow's limit of 8 on a buffer whose
+  slew and capacitance pass. It is a flow rule, not a library limit.
 
 ## 11. Host interface
 
