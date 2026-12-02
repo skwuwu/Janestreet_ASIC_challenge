@@ -4,6 +4,7 @@ through its pads, an SPI host peer drives the host interface, and the golden
 model runs in lockstep (RTL simulation only) with every host action mirrored
 into it on the cycle the RTL commits it."""
 
+import os
 from collections import deque
 
 from cocotb.clock import Clock
@@ -12,6 +13,9 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 from sw.tests.harness import Board, GenPeer
 
 PHYS_OUT = {**{f"uo{i}": i for i in range(7)}, **{f"uio{i}": 7 + i for i in range(8)}}
+# Clock period in ps. The default keeps the existing tests fast; the SDF runs
+# use the signoff period (CLK_PS=16660).
+CLK_PS = int(os.environ.get("CLK_PS", "16000"))
 FILTER_CODE = {0: 0, 2: 1, 4: 2, 8: 3}
 SRC_CODE = {"in": 0, "out": 1, "both": 2}
 
@@ -63,6 +67,8 @@ def words_from(rx, skip):
 class Txn:
     def __init__(self, tx):
         self.tx, self.rx, self.done = list(tx), [], False
+        self.abort = None               # JitterSpiHost: raise CSN after this many bits
+        self.aim = None                 # JitterSpiHost: (bit, cond, delay) to time one SCK rise
 
 
 class SpiHost(GenPeer):
@@ -105,6 +111,61 @@ class SpiHost(GenPeer):
             yield self.half
             self.set("ui7", 1)
             yield 2 * self.half
+            t.done = True
+            self.active = False
+
+
+class JitterSpiHost(SpiHost):
+    """SpiHost whose every SCK half period, CSN setup and CSN hold is drawn at
+    random from [lo, hi] cycles, with random gaps between transactions. A Txn
+    with `abort` set raises CSN after that many bits, in the middle of a byte or
+    a word; one with `aim` = (bit, cond, delay) holds SCK low before that bit's
+    rise until cond() holds, then `delay` more cycles, to put the byte's strobe
+    on a chosen engine cycle. Sub-cycle phase is not modeled: the 2-FF synchronizer turns any
+    phase into capture on one of two adjacent cycles, and the random whole-cycle
+    lengths cover both."""
+
+    def __init__(self, rng, lo=6, hi=9):
+        super().__init__(half=lo)
+        self.rng, self.lo, self.hi = rng, lo, hi
+
+    def _h(self):
+        return self.rng.randint(self.lo, self.hi)
+
+    def proc(self):
+        self.set("ui7", 1)
+        self.set("ui6", 0)
+        self.set("ui5", 0)
+        while True:
+            yield lambda: bool(self.queue)
+            t = self.queue.popleft()
+            self.active = True
+            self.set("ui7", 0)
+            yield self._h()
+            bits = 0
+            for byte in t.tx:
+                v = 0
+                for i in range(7, -1, -1):
+                    if bits == t.abort:
+                        break
+                    self.set("ui5", (byte >> i) & 1)
+                    yield self._h()
+                    if t.aim and t.aim[0] == bits:
+                        yield t.aim[1]
+                        if t.aim[2]:
+                            yield t.aim[2]
+                    v = (v << 1) | self.lv("uo7")
+                    self.set("ui6", 1)
+                    yield self._h()
+                    self.set("ui6", 0)
+                    bits += 1
+                else:
+                    t.rx.append(v)
+                    continue
+                break
+            yield self._h()
+            self.set("ui7", 1)
+            yield self.rng.randint(2 * self.lo, 4 * self.hi)
             t.done = True
             self.active = False
 
@@ -233,6 +294,10 @@ class RtlBoard(Board):
         self.top = dut.user_project
         self.lockstep = hasattr(self.top, "u_host") and hasattr(self.top, "u_eng0")
         self.on_step = None
+        # SDF runs (test/Makefile, SDF=...): a timing-annotated netlist shadows
+        # the RTL and must match its pads on every cycle
+        self.shadow = hasattr(dut, "gl_uo_out")
+        self.shadow_cycles = 0
         # the model starts fully configured; the chip only after load_all()
         self.compare = False
         SUITE_COVERAGE.new_case()
@@ -245,6 +310,13 @@ class RtlBoard(Board):
         dut = self.dut
         await FallingEdge(dut.clk)
         s = self.sys
+        if self.shadow:
+            rtl = [str(dut.uo_out.value), str(dut.uio_out.value), str(dut.uio_oe.value)]
+            gl = [str(dut.gl_uo_out.value), str(dut.gl_uio_out.value), str(dut.gl_uio_oe.value)]
+            if rtl != gl:
+                raise AssertionError(f"t={self.t}: netlist pads uo/uio_out/uio_oe={gl} "
+                                     f"differ from RTL {rtl}")
+            self.shadow_cycles += 1
         try:
             s.uo, s.uio_out, s.uio_oe = int(dut.uo_out.value), int(dut.uio_out.value), int(dut.uio_oe.value)
         except ValueError:
@@ -365,7 +437,7 @@ class RtlBoard(Board):
 
 
 async def make_board(dut, programs, open_drain=(), rise=0):
-    Clock(dut.clk, 16, unit="ns").start()
+    Clock(dut.clk, CLK_PS, unit="ps").start()
     dut.ena.value = 1
     dut.ui_in.value = 0x80
     dut.uio_in.value = 0xFF if open_drain else 0

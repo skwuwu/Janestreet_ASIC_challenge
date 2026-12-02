@@ -4,6 +4,7 @@ every cycle's pad outputs must match it; at gate level only the end-to-end
 protocol results are checked."""
 
 import os
+import random
 
 import cocotb
 
@@ -19,7 +20,7 @@ from sw.tests.test_usb import rx_words
 from sw.tests.test_jtag import RESET_TO_IDLE, dr_scan, ir_scan
 from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case
 from sw.asm import isa
-from tre_tb import SUITE_COVERAGE, Coverage, HostAgent, ebase, make_board, read_regs, words_from, write_regs
+from tre_tb import SUITE_COVERAGE, Coverage, HostAgent, JitterSpiHost, ebase, make_board, read_regs, words_from, write_regs
 
 GL = os.environ.get("GATES") == "yes"
 DATA = [0x55, 0xA3, 0x00, 0xFF]
@@ -292,6 +293,103 @@ async def test_irq(dut):
     assert not irq()
     mask = await b.host_do(read_regs(ebase(0) + 0x1B, 1))
     assert words_from(mask, 2) == [0x081]
+
+
+# Every row writes a register or a flag, and every ~170 cycles the engine moves
+# one word through each FIFO, so host writes, flag clears, pushes and pops land
+# on the same cycle as the engine's own update.
+COLLIDE = """
+.shift out=msb obits=16 in=msb ibits=16
+.pin P0 0 uo0
+.reg R0 20
+top:    DEC R1, P0.out=~, P0.oe=1
+        MOV R2, R1
+        XOR R3, R1
+        FLAG set 0
+        FLAG clear 0
+        DEC R0
+        FLAG set 1 -> io if Z
+        FLAG clear 1 -> top
+io:     PULL                            ; the FIFOs move at about the host's rate,
+        MOV ISR, OSR                    ; so they sit part full and a host push or
+        PUSH                            ; pop can meet the engine's on one cycle
+        MOV R0, #20 -> top
+"""
+STRESS_TXNS = int(os.environ.get("STRESS_TXNS", "400"))
+
+
+@cocotb.test()
+async def test_host_stress(dut):
+    """Asynchronous host stress, compared with the golden model every cycle:
+    SPI with random SCK half periods and CSN timing, transactions aborted mid-byte,
+    and host writes that collide with the engine's writes to the same register,
+    flag or FIFO on the same cycle (the host wins a register, a clear wins a flag)."""
+    rng = random.Random(7)
+    b = await make_board(dut, [assemble(COLLIDE)])
+    b.peers.remove(b.host)
+    b.host = b.add(JitterSpiHost(rng))
+    await b.load_all()
+    hits = {"reg": 0, "flag": 0, "push_pull": 0, "pop_push": 0}
+    events = b._events
+
+    def probe():
+        ev = events()
+        if b.lockstep and b.compare:
+            e0 = b.top.u_eng0
+            ex = int(e0.executed.value)
+            op = a = bb = 0
+            if ex:
+                op, a, bb = int(e0.f_op.value), int(e0.f_a.value), int(e0.f_b.value)
+            if ev["reg"] & 1 and ex and op in (6, 7, 9) and a == ev["reg_idx"]:
+                hits["reg"] += 1
+            if ev["fclr"] & 0xF and ex and op == 13 and a == 1 and ev["fclr"] >> (bb & 3) & 1:
+                hits["flag"] += 1
+            # a host push or pop on the cycle of the engine's PULL or PUSH row
+            # (whatever the FIFO level: a pop, an underflow, an overflow)
+            hits["push_pull"] += bool(ev["push"] & 1 and ex and op == 4)
+            hits["pop_push"] += bool(ev["pop"] & 1 and ex and op == 5)
+        return ev
+    b._events = probe
+    await b.start(mask=1)
+    eng = b.model.engines[0]
+    e1 = ebase(1)
+    await b.host_do(write_regs(e1 + 0x15, [0x1234]))
+    for i in range(STRESS_TXNS):
+        r = rng.random()
+        if r < 0.3:
+            tx = write_regs(ebase(0) + 0x15 + rng.choice((1, 2, 3)), [rng.randint(0, 0xFFFF)])
+        elif r < 0.45:
+            tx = write_regs(ebase(0) + 0x02, [rng.randrange(0x80)])
+        elif r < 0.65:
+            tx = [0x10] + [rng.randint(0, 0xFF) for _ in range(2 * rng.randint(1, 4))]
+        elif r < 0.85:
+            tx = [0x20] + [0] * (2 * rng.randint(1, 4))
+        else:
+            tx = read_regs(ebase(0) + 0x01, rng.randint(1, 3))
+        t = b.host.submit(tx)
+        if rng.random() < 0.15:
+            t.abort = rng.randrange(1, 8 * len(tx))
+        elif tx[0] in (0x10, 0x20) and rng.random() < 0.7:
+            # time the strobe of the last byte (push) or of a byte that pops
+            # against the engine's PULL and PUSH rows
+            bit = 8 * len(tx) - 1 if tx[0] == 0x10 else rng.choice((7, 23))
+            t.aim = (bit, lambda: eng.pc == 5 and eng.r[0] == 2, rng.randint(0, 9))
+        await b.run(until=lambda: t.done, limit=10_000)
+        # aborted writes to the stopped engine 1 must leave it untouched
+        if i % 20 == 0:
+            t = b.host.submit(write_regs(e1 + 0x15, [rng.randint(0, 0xFFFF)]))
+            t.abort = rng.randrange(1, 32)
+            p = b.host.submit([0x11, 0xAB, 0xCD])
+            p.abort = rng.randrange(1, 24)
+            await b.run(until=lambda: p.done, limit=10_000)
+            r0 = words_from(await b.host_do(read_regs(e1 + 0x15, 1)), 2)[0]
+            assert r0 == 0x1234, f"aborted write changed engine 1 R0: {r0:#06x}"
+            st = await b.host_do(read_regs(e1 + 0x01, 1))
+            assert words_from(st, 2)[0] >> 8 & 7 == 0, "aborted push reached engine 1"
+    await b.host_do([0x04, 0x00, 0x00])
+    await check_state(b)
+    dut._log.info(f"host stress: {STRESS_TXNS} transactions, same-cycle collisions {hits}")
+    assert all(v > 0 for v in hits.values()), hits
 
 
 FUZZ_SEEDS = int(os.environ.get("FUZZ_SEEDS", "12"))

@@ -7,11 +7,14 @@
 module tb ();
 
   // Dump the signals to a FST file. You can view it with gtkwave or surfer.
+  // (not in SDF runs: a dump of the whole netlist would dominate run time)
+`ifndef GL_SHADOW
   initial begin
     $dumpfile("tb.fst");
     $dumpvars(0, tb);
     #1;
   end
+`endif
 
   // Wire up the inputs and outputs:
   reg clk;
@@ -34,5 +37,18 @@ module tb ();
       .clk    (clk),      // clock
       .rst_n  (rst_n)     // not reset
   );
+
+`ifdef GL_SHADOW
+  // The routed netlist with back-annotated delays runs next to the RTL on the
+  // same inputs; the testbench compares the pads of both on every cycle.
+  wire [7:0] gl_uo_out, gl_uio_out, gl_uio_oe;
+  tt_um_skwuwu_protocol_emu_gl gl_project (
+      .ui_in(ui_in), .uo_out(gl_uo_out), .uio_in(uio_in), .uio_out(gl_uio_out),
+      .uio_oe(gl_uio_oe), .ena(ena), .clk(clk), .rst_n(rst_n)
+  );
+`ifdef SDF_FILE
+  initial $sdf_annotate(`SDF_FILE, gl_project);
+`endif
+`endif
 
 endmodule

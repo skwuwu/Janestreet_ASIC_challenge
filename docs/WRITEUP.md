@@ -68,6 +68,16 @@ Five layers, each with a different job. Every layer runs in CI on every push.
 2. **RTL lockstep** (`test/`, cocotb + Icarus). The RTL and the golden model
    run side by side. Every pad output and every FIFO value must match on every
    cycle, for every protocol program and for a directed IRQ test.
+
+   A host stress test drives SPI with a random length for every SCK half
+   period and CSN gap. It aborts 15 % of the transactions mid-byte or
+   mid-word, and checks that an aborted register write or push leaves the
+   target untouched. The test also times host transactions against a firmware
+   loop in which every row writes a register, a flag or a FIFO. As a result,
+   host writes, flag clears, pushes and pops land on the same cycle as the
+   engine's own update of that register, flag or FIFO. The lockstep then shows
+   that the RTL resolves each collision as the model does (the host wins a
+   register, a clear wins a flag).
 3. **Random lockstep fuzzing** (`test/fuzz.py`). Each run has:
    - random programs that keep the encoding rules;
    - random configuration (pins, LUTs, trap, resync, CRC, shift, IRQ);
@@ -95,14 +105,18 @@ Five layers, each with a different job. Every layer runs in CI on every push.
    | Both together | 16/16 | 53/53 |
 
    Every timer action ran, and traps were taken.
-4. **Formal proofs** (`formal/`, SymbiYosys k-induction). The engine FIFOs and
-   the SPI host interface are proven for every input sequence:
+4. **Formal proofs** (`formal/`, SymbiYosys k-induction). The engine FIFOs,
+   the safety invariants of the execute core and the SPI host interface are
+   proven for every input sequence:
    - no overflow or underflow, and word order and integrity;
+   - reset and restart state, a stopped engine frozen, and the PC, pins,
+     registers, FIFO traffic, `SIG` and timer changing only in the ways the
+     current row, trap or host write allows;
    - an independent reference deserializer;
    - strobes bound to their command and byte position;
    - read/write boundaries, and configuration changed only by writes.
 
-   Seven injected bugs each break a proof. See
+   Fifteen injected bugs each break a proof. See
    [`formal/README.md`](../formal/README.md).
 5. **Gate level.** The test suite also runs on the post-layout netlist in the
    GDS workflow.

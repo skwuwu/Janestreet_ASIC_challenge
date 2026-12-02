@@ -192,3 +192,30 @@ change is proven.
    +0.2 ns, antenna 0, DRC, LVS and precheck clean, and the miter proof passes.
 5. **Fallback.** If (a) misses its target, the submitted v0.5 design stays as
    it is.
+
+## 7. A clean-slate redesign (assessed, not planned)
+
+A second option drops the current firmware and the one-row-per-cycle semantics
+and aims at a different class of chip: four engines at 110–125 MHz, full-speed
+USB and CAN FD. It has five parts. Each is assessed against the current design.
+
+| Part | Assessment |
+|---|---|
+| Two-stage pipeline with a branch delay slot and predication, 110–125 MHz | The registered row removes the SRAM clock-to-output from the execute path, but the execute stage itself is not about 7 ns. Without `A_DOUT` the worst paths still hold roughly 10 ns of logic (64:1 predicate select, LUTs, 16-bit datapath, write enables of about 500 flip-flops) in the slow corner. 110 MHz would need that logic split again, and that changes the ISA. Delay slots change the timing of every program. The clock and I/O path of the Tiny Tapeout harness also has to be checked against a 100 MHz-plus design clock before any of this matters. |
+| 2P 256 x 32 shared SRAM, 32-bit rows, four engines | The macro exists in the PDK. A 32-bit row holds about half of today's fields (two pin actions, timer, datapath op, branch and wait share one row today), so programs get longer and each bit takes more rows. That works against the clock gain. Four engines roughly double the engine area, and the eight open-drain pins still limit how many bus protocols can run at once. |
+| Line-coding offload (NRZI, bit stuffing, Manchester) | The run-length counter already detects stuff bits and stuff errors in hardware (`RUN` in `usb_ls.s` and `can_node.s`); firmware only inserts and drops the bit. A fixed NRZI and stuffing block would remove some rows, but it would be the first protocol-specific block in the design. It can stay generic only if the run length, the inserted bit and the NRZI enable stay configuration. |
+| Quad SPI host at 25–30 MHz, auto-ACK response buffer | The host pins go through 2-flip-flop synchronizers, which limits SCK to a fraction of the 60 MHz clock. 25 MHz needs SCK as a second clock domain. That adds a clock-domain crossing, which is the hardest part to verify, and it takes four of the eight bidirectional pins. A preloaded response can already be done in firmware: a register or a FIFO word holds the handshake, and the engine sends it without the host. The missing piece is FIFO depth and watermark IRQs (section 4), not a new block. |
+| Windowed pin mapping instead of full crossbars | The crossbars are small: one 16:1 select per output pad and one 24:1 select per virtual input, and the input select already sits between the synchronizer flip-flops (`isa.md`). They are not on the critical path. Windows would forbid pin assignments that the programs use today, for example I2C on any two open-drain pads. |
+
+**Conclusion.**
+
+- **Not for this submission.** The redesign replaces the ISA, the assembler,
+  the golden model, all 11 programs, the 135 peer tests, the lockstep and
+  fuzz benches and the formal properties. That cannot be done and verified to
+  the current level before the deadline.
+- **Two parts are worth keeping for a later version.** The dual-port macro
+  scales the engine count without more macros. A configurable stuffing and
+  NRZI stage could keep the hardware generic.
+- **The others conflict with the current design.** Delay slots and narrow
+  rows conflict with static program timing. Windowed pins conflict with the
+  crossbar flexibility the protocols rely on.

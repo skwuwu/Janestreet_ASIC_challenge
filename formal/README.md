@@ -1,19 +1,19 @@
 # Formal verification
 
-SymbiYosys proofs of the two blocks that every protocol depends on: the engine
-FIFOs and the SPI host interface. Each property file is included at the end of
+SymbiYosys proofs of the engine FIFOs, safety invariants of the engine's
+execute core, and the SPI host interface. Each property file is included at the end of
 its module under `` `ifdef FORMAL ``, so the synthesized netlist is unchanged.
 
 ```bash
 source env.sh
 cd formal
-sby -f fifo.sby prove cover     # about 10 s
+sby -f engine.sby prove cover   # about 30 s
 sby -f host.sby prove cover     # about 3 min
 ```
 
 CI runs the same commands (`.github/workflows/formal.yaml`).
 
-## Engine FIFOs (`fifo.sby`, `tre_engine_props.vh`)
+## Engine FIFOs (`engine.sby`, `tre_engine_props.vh`)
 
 The top is the whole `tre_engine`, with every input free: instruction rows,
 configuration, host strobes and pads. The properties therefore hold for every
@@ -36,6 +36,41 @@ Proven by k-induction (depth 8):
 
 Covers reach a full FIFO and the pop of a tracked word at full depth, for both
 directions.
+
+## Engine safety invariants (`engine.sby`, `tre_engine_props.vh`)
+
+Same top and free inputs as the FIFO proof, so the configuration may even
+change while the engine runs. These properties do not say that a row computes
+the right value; the golden-model lockstep covers that. They say that the
+engine never does something its state does not allow. Proven by k-induction
+(depth 8):
+
+- **Reset and restart.** After either, the PC is the entry row, the engine
+  fetches, and pins, timer, trap, accumulator, flags and both FIFOs are clear.
+  Reset also stops the engine and clears R0–R5.
+- **A stopped engine is frozen.** PC, fetch state, pins, timer, shift
+  registers, counters, CRC, run length, `Z` and trap stay unchanged. Flags
+  change only by host clears. The engine makes no FIFO traffic, and the IMEM
+  address is the PC.
+- **Execution.**
+  - Only an enabled engine past its fetch cycle executes a row or takes a
+    trap, and never both in one cycle.
+  - The first enabled cycle after a restart only fetches.
+  - The PC moves only to the branch target or PC+1 of an executed row, or to
+    the trap vector of a taken trap, which disarms the trap. Otherwise it holds.
+- **Pins** change only on an executed row, at most two bits per cycle (the two
+  pin slots).
+- **Registers.** R0–R5 change only by a host write to that register, by an
+  executed `MOV`/`XOR`/`AND`/`DEC`/`CLR` that names it, or by the timer capture
+  into R5.
+- **FIFO traffic** comes only from the engine's `PULL`/`PUSH` rows or from
+  autopull and autopush.
+- **`SIG`** is driven only on a `SIG` row, one bit at a time, never set and
+  clear together.
+- **Timer.** It starts only on an executed timer row, and a stopped timer
+  holds its count.
+
+Covers reach a taken trap and a `SIG` set.
 
 ## SPI host interface (`host.sby`, `tre_host_props.vh`)
 
@@ -87,6 +122,14 @@ proof fail (an induction counterexample or a base-case trace):
 | FIFO | TX full check off by one (accepts a fifth word) |
 | FIFO | RX full check off by one |
 | FIFO | TX write slot off by one |
+| Engine | Pins written on rows that do not execute |
+| Engine | A taken trap stays armed |
+| Engine | Restart leaves the pin outputs set |
+| Engine | `MATCH` writes its register |
+| Engine | The timer counts while the engine is stopped |
+| Engine | `SIG` sets and clears the same bit |
+| Engine | The fetch cycle also executes the row |
+| Engine | `PUSH` also pops the TX FIFO |
 | Host | A read (`0x03`) writes the entry register |
 | Host | Push on the high byte of a word |
 | Host | IMEM write address off by one |

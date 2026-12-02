@@ -1,4 +1,5 @@
-# Engine FIFOs: occupancy, flags and word order for every program,
+# Engine FIFOs (occupancy, flags, word order) and execute-core safety
+# invariants, for every program,
 # configuration and host behavior (all engine inputs are free).
 [tasks]
 prove

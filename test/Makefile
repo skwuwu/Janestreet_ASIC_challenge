@@ -10,7 +10,24 @@ PROJECT_SOURCES = project.v tre_engine.v tre_host.v imem.v sram_bb.v
 SRAM_MODELS = $(PWD)/ihp_sram/RM_IHPSG13_1P_core_behavioral_bm_bist.v \
               $(PWD)/ihp_sram/RM_IHPSG13_1P_256x64_c2_bm_bist.v
 
-ifneq ($(GATES),yes)
+ifneq ($(SDF),)
+
+# RTL with a timing-annotated gate-level shadow: SDF=<file.sdf> and
+# GL_NETLIST=<file.nl.v> from the GDS run (runs/wokwi/final/sdf, final/nl).
+# The RTL keeps the golden-model lockstep; the netlist is compared with the
+# RTL pad for pad on every cycle. -gspecify and -ginterconnect enable the cell
+# and wire delays; they need Icarus 13 or later (ICARUS_BIN_DIR=...).
+SIM_BUILD        = sim_build/sdf
+VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
+COMPILE_ARGS    += -DSIM -DFUNCTIONAL -DGL_SHADOW -gspecify -ginterconnect -DSDF_FILE=\"$(SDF)\"
+PDK ?= ihp-sg13cmos5l
+PDK_CELL_PREFIX = $(patsubst ihp-%,%,$(PDK))
+PDK_LIBS_REF = $(PDK_ROOT)/$(PDK)/libs.ref
+VERILOG_SOURCES += $(wildcard $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_udp.v)
+VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_stdcell.v
+VERILOG_SOURCES += $(SIM_BUILD)/gl_shadow.v
+
+else ifneq ($(GATES),yes)
 
 # RTL simulation:
 SIM_BUILD				= sim_build/rtl
@@ -34,7 +51,9 @@ VERILOG_SOURCES += $(wildcard $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog
 VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_stdcell.v
 
 # this gets copied in by the GDS action workflow
-VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
+GL_NETLIST ?= $(PWD)/gate_level_netlist.v
+VERILOG_SOURCES += $(GL_NETLIST)
+
 
 endif
 
@@ -56,3 +75,10 @@ COCOTB_TEST_MODULES = test
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim
+
+ifneq ($(SDF),)
+# the netlist under a second module name, next to the RTL
+$(SIM_BUILD)/gl_shadow.v: $(GL_NETLIST)
+	mkdir -p $(SIM_BUILD)
+	sed 's/^module tt_um_skwuwu_protocol_emu\b/module tt_um_skwuwu_protocol_emu_gl/' $< > $@
+endif

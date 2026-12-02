@@ -1,4 +1,5 @@
-// Formal properties of the engine FIFOs, included at the end of tre_engine
+// Formal properties of the engine FIFOs and execute-core safety invariants
+// (second half of the file), included at the end of tre_engine
 // under `ifdef FORMAL. Every input of the engine is free: the instruction rows,
 // the configuration, the host strobes and the pads. The properties therefore
 // hold for every program, every configuration and every host behavior.
@@ -107,5 +108,111 @@
       cover (rx_n == 3'd4);
       cover (f_tt && tx_pop && f_tp == 3'd0 && tx_n == 3'd4);
       cover (f_rt && host_pop_ok && f_rp == 3'd0 && rx_n == 3'd4);
+    end
+  end
+
+  // ================================================================ engine safety
+  // Safety invariants of the execute core. They hold for every row stream,
+  // configuration (including changes while running), pad input and host
+  // behavior; they do not say that a row computes the right value (the golden
+  // model lockstep covers that), only that the engine never does what its
+  // state does not allow.
+
+  wire sp_trap = enabled && !fetching && trap_armed && trap_en && P[trap_pred];
+  reg sp_prev_ok = 1'b0;        // last cycle was out of reset and not a restart
+  always @(posedge clk) sp_prev_ok <= rst_n && !restart;
+  wire sp_live = f_past_valid && sp_prev_ok && rst_n;
+
+  function [4:0] sp_pop16(input [15:0] v);
+    integer b;
+    begin
+      sp_pop16 = 5'd0;
+      for (b = 0; b < 16; b = b + 1) sp_pop16 = sp_pop16 + {4'd0, v[b]};
+    end
+  endfunction
+
+  // ---- every cycle
+  always @* begin
+    if (rst_n && f_past_valid) begin
+      // only an enabled, fetched engine executes, traps or moves data
+      if (executed || sp_trap) assert (enabled && !fetching);
+      assert (!(executed && sp_trap));
+      if (!enabled) begin
+        assert (!tx_pop && !rx_push);
+        assert (imem_addr == pc);
+      end
+      // engine FIFO traffic only from its own instructions or auto modes
+      if (tx_pop) assert (autopull || (executed && f_op == OP_PULL));
+      if (rx_push) assert (autopush || (executed && f_op == OP_PUSH));
+      // SIG: only on a SIG row, one bit, never set and clear together
+      if (sig_set != 4'd0 || sig_clr != 4'd0) assert (executed && f_op == OP_SIG);
+      assert ($onehot0({sig_set, sig_clr}));
+    end
+  end
+
+  // ---- reset and restart: the documented initial state
+  always @(posedge clk) begin
+    if (f_past_valid && !$past(rst_n)) begin
+      assert (!enabled && regs == 96'd0);
+    end
+    if (f_past_valid && (!$past(rst_n) || $past(restart))) begin
+      assert (pc == $past(cfg_entry) && fetching);
+      assert (out == 8'd0 && oe == 8'd0);
+      assert (!t_run && tc == 16'd0 && !trap_armed && !acc_on);
+      assert (flags == 4'd0 && !txu && !rxo && !hfull);
+      assert (tx_n == 3'd0 && rx_n == 3'd0);
+    end
+  end
+
+  // ---- one step
+  integer sr;
+  always @(posedge clk) begin
+    if (sp_live) begin
+      // a stopped engine is frozen: only the host may touch it
+      if (!$past(enabled)) begin
+        assert (pc == $past(pc) && fetching == $past(fetching));
+        assert (out == $past(out) && oe == $past(oe));
+        assert (tc == $past(tc) && t_run == $past(t_run) && psel == $past(psel));
+        assert (osr == $past(osr) && oc == $past(oc) && isr == $past(isr) && ic == $past(ic));
+        assert (crc == $past(crc) && acc_on == $past(acc_on) && rl == $past(rl) && rlb == $past(rlb));
+        assert (z == $past(z) && trap_armed == $past(trap_armed));
+        assert (flags == ($past(flags) & ~$past(h_flag_clr[3:0])));
+        assert (txu == ($past(txu) && !$past(h_flag_clr[4])));
+        assert (rxo == ($past(rxo) && !$past(h_flag_clr[5])));
+      end
+      // the first enabled cycle after a restart only fetches
+      if ($past(enabled && fetching)) assert (!fetching && pc == $past(pc));
+      // the PC moves only by an executed row or a taken trap
+      if ($past(executed))
+        assert (pc == $past(f_tgt) || pc == $past(pc) + 8'd1);
+      else if ($past(sp_trap))
+        assert (pc == $past(trap_vec) && !trap_armed);
+      else
+        assert (pc == $past(pc));
+      // pins change only on an executed row, at most two bits (two pin slots)
+      if (!$past(executed)) assert (out == $past(out) && oe == $past(oe));
+      assert (sp_pop16({out ^ $past(out), oe ^ $past(oe)}) <= 5'd2);
+      // a register changes only by a host write or by an executed row that
+      // names it (MOV/XOR/AND/DEC/CLR into A, or the timer capture into r5)
+      for (sr = 0; sr < 6; sr = sr + 1) begin
+        if (regs[16*sr +: 16] != $past(regs[16*sr +: 16]))
+          assert (($past(h_reg_we) && $past(h_reg_idx) == sr)
+                  || ($past(executed) && $past(f_a) == sr
+                      && ($past(f_op) == OP_MOV || $past(f_op) == OP_XOR || $past(f_op) == OP_AND
+                          || $past(f_op) == OP_DEC || $past(f_op) == OP_CLR))
+                  || ($past(executed) && $past(f_tmr) == 3'd7 && sr == 5));
+      end
+      // the timer runs only after an executed start, and stopped means frozen
+      if (t_run && !$past(t_run))
+        assert ($past(executed) && $past(f_tmr) != 3'd0 && $past(f_tmr) <= 3'd4);
+      if (!$past(t_run) && !($past(executed) && $past(f_tmr) != 3'd0))
+        assert (tc == $past(tc));
+    end
+  end
+
+  always @* begin
+    if (rst_n) begin
+      cover (sp_trap);
+      cover (executed && sig_set != 4'd0);
     end
   end
