@@ -11,6 +11,8 @@ jobs:
         uses: YosysHQ/setup-oss-cad-suite@v3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          # pinned: a nightly release can be published before its Linux build
+          version: "2026-12-01"
 
       - name: Engine FIFOs and safety invariants (k-induction proof and cover)
         run: cd formal && sby -f engine.sby prove cover
