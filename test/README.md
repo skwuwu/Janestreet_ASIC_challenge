@@ -46,6 +46,22 @@ make -B ICARUS_BIN_DIR=<icarus 13+ bin> PDK_ROOT=<pdk root> CLK_PS=16660 \
 checks, so a setup or hold failure shows up as a pad mismatch, not as a
 violation message.
 
+The make rule passes the SDF through `sdf_prep.py` first. Without it, Icarus
+skips the top cell, which holds every wire delay, because the netlist runs
+under a renamed module. It also stops reading at the SRAM macro, because it
+cannot parse a bit-select in an `IOPATH`. The script renames the top cell
+type and replaces the 64 per-bit SRAM clock-to-output paths with their
+maximum. `SRAM_SPECIFY` adds the matching path to the functional SRAM model,
+which otherwise drives its output with no delay. After annotation, the only
+SDF messages left are the two "Chosen value not defined" lines for the empty
+typical voltage and process fields, and warnings about negative hold limits,
+which Icarus treats as zero.
+
+An SDF parse takes about 30 minutes, and the simulation runs at about 16 cycles
+per second. cocotb runs all selected tests in one process, so select several
+tests with `COCOTB_TEST_FILTER` per run instead of starting one process per
+test.
+
 If you wish to save the waveform in VCD format instead of FST format, edit tb.v to use `$dumpfile("tb.vcd");` and then run:
 
 ```sh

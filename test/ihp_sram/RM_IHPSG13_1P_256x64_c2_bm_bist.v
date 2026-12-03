@@ -99,6 +99,16 @@ module RM_IHPSG13_1P_256x64_c2_bm_bist (
                     .A_BIST_BM(A_BIST_BM)
 		);
 
+`ifdef SRAM_SPECIFY
+    // Local addition for back-annotated simulation (test/sdf_prep.py): one
+    // clock-to-output path that the SDF IOPATH annotates. The functional
+    // model has no specify block, so without it the SRAM output would
+    // change with no delay after the clock edge.
+    specify
+      (A_CLK *> A_DOUT) = (1.0, 1.0);
+    endspecify
+`endif
+
 `else
 
     wire A_CLK_DELAY;

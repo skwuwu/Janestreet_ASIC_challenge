@@ -17,9 +17,12 @@ ifneq ($(SDF),)
 # The RTL keeps the golden-model lockstep; the netlist is compared with the
 # RTL pad for pad on every cycle. -gspecify and -ginterconnect enable the cell
 # and wire delays; they need Icarus 13 or later (ICARUS_BIN_DIR=...).
-SIM_BUILD        = sim_build/sdf
+# sdf_prep.py rewrites the SDF into a form Icarus reads to the end, and
+# SRAM_SPECIFY gives the SRAM model a clock-to-output path to annotate.
+SIM_BUILD       ?= sim_build/sdf
+SDF_PREP         = $(abspath $(SIM_BUILD))/annotate.sdf
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
-COMPILE_ARGS    += -DSIM -DFUNCTIONAL -DGL_SHADOW -gspecify -ginterconnect -DSDF_FILE=\"$(SDF)\"
+COMPILE_ARGS    += -DSIM -DFUNCTIONAL -DGL_SHADOW -DSRAM_SPECIFY -gspecify -ginterconnect -DSDF_FILE=\"$(SDF_PREP)\"
 PDK ?= ihp-sg13cmos5l
 PDK_CELL_PREFIX = $(patsubst ihp-%,%,$(PDK))
 PDK_LIBS_REF = $(PDK_ROOT)/$(PDK)/libs.ref
@@ -81,4 +84,10 @@ ifneq ($(SDF),)
 $(SIM_BUILD)/gl_shadow.v: $(GL_NETLIST)
 	mkdir -p $(SIM_BUILD)
 	sed 's/^module tt_um_skwuwu_protocol_emu\b/module tt_um_skwuwu_protocol_emu_gl/' $< > $@
+
+$(SDF_PREP): $(SDF) $(PWD)/sdf_prep.py
+	mkdir -p $(SIM_BUILD)
+	python $(PWD)/sdf_prep.py $< $@
+
+$(SIM_BUILD)/sim.vvp: $(SDF_PREP)
 endif
