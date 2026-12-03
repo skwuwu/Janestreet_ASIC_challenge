@@ -119,7 +119,24 @@ Five layers, each with a different job. Every layer runs in CI on every push.
    Fifteen injected bugs each break a proof. See
    [`formal/README.md`](../formal/README.md).
 5. **Gate level.** The test suite also runs on the post-layout netlist in the
-   GDS workflow.
+   GDS workflow, with unit delays.
+
+   A second gate-level bench uses the signoff delays: cell, wire and SRAM
+   clock-to-output delays from the SDF files of the GDS run, at the 16.66 ns
+   signoff period. The routed netlist runs next to the RTL on the same inputs,
+   and its pads must equal the RTL pads on every cycle, while the RTL stays in
+   lockstep with the golden model.
+
+   The slow (1.08 V, 125 °C) and fast (1.32 V, -40 °C) corners pass the
+   following tests:
+   - host registers, UART TX and RX, SPI target modes 0–3, I2C target and IRQ;
+   - one fuzz seed;
+   - the host stress test with 150 transactions. It hits every collision kind,
+     and the netlist resolves each one as the RTL does.
+
+   That is about 300K cycles per corner. The rest of the suite is left out
+   because an SDF simulation runs at about 16 cycles per second (see
+   [`test/README.md`](../test/README.md)).
 
 ## Design decisions and their limits
 
