@@ -11,7 +11,7 @@ controller loads programs and exchanges data.
 - **Primitives only in hardware.** Timers, shift registers, a configurable
   CRC, a run-length counter, condition LUTs and FIFOs are all generic. None of
   them knows a protocol.
-- **Protocols in firmware.** Every protocol is a firmware program of 5 to 130
+- **Protocols in firmware.** Every protocol is a firmware program of 4 to 130
   rows.
 - **The host keeps what is not time-critical.** Each protocol is split so that
   the engine handles bit timing and line-level framing, and the host handles
@@ -40,13 +40,15 @@ All programs run unchanged on the same silicon. Row counts are out of 256.
 | I2C controller | `i2c_ctrl.s` | 18 | START/STOP, open drain, clock stretching, ACK | addresses, bytes |
 | I2C target | `i2c_tgt.s` | 18 | START/STOP detection, address match, ACK, clock stretching | read data, handling of received bytes |
 | 1-Wire controller | `onewire_ctrl.s` | 20 | reset and presence detect, read and write slots | ROM commands, CRC8 |
+| WS2812B LED chain | `ws2812_tx.s` | 7 | bit waveform, gapless bytes | pixel data, latch gap between frames |
+| PS/2 receiver | `ps2_rx.s` | 4 | clock filtering, 11-bit frames, dropping partial frames | parity check, scan codes |
 | Arm SWD host | `swd_host.s` | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data | parity, DP/AP transactions, retries |
 | JTAG controller | `jtag_ctrl.s` | 44 | TCK, TMS walks, scans with TDO capture, flow control | TAP state walk, IR/DR contents, chains |
 | CAN 2.0A node | `can_node.s` | 130 | stuffing, CRC15, arbitration, ACK, bit and stuff errors | frame contents, retransmission, restart after an error |
 | Low-speed USB link | `usb_ls.s` | 94 | SYNC, NRZI, stuffing, EOP, CRC16 | PIDs, CRC5, transactions |
 
 The first six rows are the competition's acceptance cases, and none of them
-needed protocol-specific hardware. The last five were added after the RTL was
+needed protocol-specific hardware. The others were added after the RTL was
 frozen. They needed no RTL change; the only tool change was one assembler
 option (output inversion for the CAN TX pin, which the hardware already had).
 
@@ -55,10 +57,11 @@ option (output inversion for the CAN TX pin, which the hardware already had).
 Five layers, each with a different job. Every layer runs in CI on every push.
 
 1. **Golden model** (`sw/asm/model.py`). A cycle-accurate Python model of the
-   ISA and the host interface. The pytest suite (135 tests, `sw/tests`) runs
+   ISA and the host interface. The pytest suite (156 tests, `sw/tests`) runs
    every program against a behavioral model of the far end:
    - a UART peer, SPI peers and I2C peers;
-   - a 1-Wire device and an SW-DP;
+   - a 1-Wire device, a PS/2 keyboard and an SW-DP;
+   - a WS2812B decoder with the datasheet timing windows;
    - a daisy-chained TAP;
    - a CAN node on a wired-AND bus with loop delay;
    - a low-speed USB node that recovers its clock.
@@ -143,9 +146,13 @@ Five layers, each with a different job. Every layer runs in CI on every push.
 ### Two engines
 
 The word format supports four engines (two engine-select bits in the crossbar,
-four shared `SIG` bits), and area is not the limit: the design uses 34.6 % of
-the tiles. Two engines were built because the other limits bind first:
+four shared `SIG` bits). Two engines were built for these reasons:
 
+- **Routable area.** Standard cells fill 34.6 % of the area outside the SRAM
+  macros. Four engines need about 1.9 times the logic (estimated from the
+  synthesized cell count per module) and two more macros, which leaves about
+  80 % utilization in the remaining area. An earlier attempt at only 40 %
+  placement density already ended with 54 routing DRC errors.
 - **Timing.** Slow-corner setup slack is +0.42 ns. The worst path runs from an
   engine's SRAM output through the predicate select into the register write
   enables, and the shared structures grow with every engine: the `SIG`
@@ -158,8 +165,8 @@ the tiles. Two engines were built because the other limits bind first:
   rows). Two engines already allow two protocols at once, or a controller and
   a target in on-chip loopback for self-test (`test_two_engines_uart_loopback`).
 
-Because the ISA already encodes four engines, a later build can add engines
-without changing the instruction format.
+The ISA already encodes four engines, so a build with more tiles or a smaller
+engine could add them without changing the instruction format.
 
 ### Setup slack traded for hold margin and antenna repair
 

@@ -22,6 +22,8 @@ ROWS = {
     "can_node.s": 130,
     "usb_ls.s": 94,
     "jtag_ctrl.s": 44,
+    "ws2812_tx.s": 7,
+    "ps2_rx.s": 4,
 }
 
 

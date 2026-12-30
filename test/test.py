@@ -11,10 +11,10 @@ import cocotb
 from sw.asm.asm import assemble
 from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, I2cTargetPeer,
                               JTAG_USER, JtagChainPeer, JtagTap, jtag_bits,
-                              OneWireDevicePeer, can_host_words,
+                              OneWireDevicePeer, Ps2DevicePeer, can_host_words, ps2_word,
                               SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
-                              usb_host_words, usb_pid, usb_token)
+                              usb_host_words, usb_pid, usb_token, ws2812_decode)
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_usb import rx_words
 from sw.tests.test_jtag import RESET_TO_IDLE, dr_scan, ir_scan
@@ -169,6 +169,35 @@ async def test_onewire(dut):
     await b.run(until=lambda: len(agent.drains[0]) == 5, limit=400_000)
     assert agent.drains[0] == [0, 0x33] + rom
     assert peer.received == [[0x33]] and peer.violations == []
+
+
+@cocotb.test(skip=GL)
+async def test_ws2812(dut):
+    grb = [0xA5, 0x00, 0xFF]
+    b = await make_board(dut, [program("ws2812_tx.s")])
+    await b.load_all()
+    await b.start()
+    b.record("uo0")
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, grb)
+    await b.run(until=lambda: not agent.pending, limit=200_000)
+    await b.run(20_000)     # the queued bytes, then more than the 280 us latch time
+    assert ws2812_decode(b.traces["uo0"]) == [grb]
+
+
+@cocotb.test(skip=GL)
+async def test_ps2_rx(dut):
+    # Clock and timeout scaled down to keep the simulation short. The clock stops
+    # inside the second frame, and the third must still arrive intact.
+    b = await make_board(dut, [program("ps2_rx.s", TIMEOUT=1200)], open_drain=("uio0", "uio1"), rise=5)
+    await b.load_all()
+    peer = b.add(Ps2DevicePeer([0x1C, (0xF0, 6), 0x5A], half=300, gap=2400, glitch=2))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    await b.run(until=lambda: peer.done, limit=200_000)
+    await b.run(until=lambda: len(agent.drains[0]) >= 2, limit=50_000)
+    assert agent.drains[0] == [ps2_word(0x1C), ps2_word(0x5A)]
 
 
 

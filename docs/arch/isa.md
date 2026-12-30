@@ -851,6 +851,8 @@ framing, and the host owns everything that is not time-critical.
 | Program | Rows | Firmware | Host |
 |---|---|---|---|
 | 1-Wire controller (`onewire_ctrl.s`) | 20 | reset and presence detect, write and read slots | ROM commands, CRC8 |
+| WS2812B LED chain (`ws2812_tx.s`) | 7 | bit waveform in thirds of a bit, gapless bytes | pixel data, latch gap between LED frames |
+| PS/2 receiver (`ps2_rx.s`) | 4 | clock filtering, 11-bit frames, dropping partial frames on a timeout | parity check, scan codes |
 | SWD host (`swd_host.s`) | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data and parity bits | parity, DP/AP transactions, retries on WAIT |
 | JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
 | CAN 2.0A node (`can_node.s`) | 130 | stuffing, CRC15, arbitration, ACK, bit and stuff errors | frame contents, retransmission, error counting, restart after an error |
@@ -864,6 +866,7 @@ Limits that follow from this split, on purpose:
   times). That is too short for a round trip through the host interface, so the
   USB program sends, receives and sniffs packets but is not a USB function.
 - **JTAG** has no adaptive clocking (RTCK).
+- **PS/2** is receive only: no host-to-device commands (keyboard LEDs, mouse enable).
 
 ## 13. Encoding headroom and stretch protocols
 
@@ -882,7 +885,7 @@ headroom.
 
 | Protocol | Assessment |
 |---|---|
-| JTAG, SWD, PS/2, 1-Wire | Implemented except PS/2 (section 12.8). TMS walks and the last-bit TMS come from host words; SWD turnaround is an `oe` change. |
+| JTAG, SWD, PS/2, 1-Wire | Implemented (section 12.8), PS/2 for receive only. TMS walks and the last-bit TMS come from host words; SWD turnaround is an `oe` change. |
 | CAN, 125–500 kbit/s | 120–480 cycles per bit. Resync on recessive-to-dominant edges, equal-mode run-length (5) for stuffing, CRC15, and arbitration as one branch comparing the sampled bit with `S`. SJW-limited soft sync is approximated by hard sync. |
 | Low-speed USB, 1.5 Mbit/s | 40 cycles per bit. TX: differential output by crossbar inversion, SE0 via two virtual pins in one row, NRZI as branches on `S`, ones-mode run-length (6), CRC5/CRC16. RX: resync on every transition, destuffing with `RUN` and `CTL STUFF`, CRC residue check with `CRCM`. Pad voltage compatibility with USB levels still has to be checked. |
 | 10BASE-T | TX only (Manchester at 3 cycles per half bit, 6 per bit), and only for data that is already on the chip: the host interface at 5 MHz SCK cannot feed 10 Mbit/s, and the FIFOs hold 8 bytes. RX is out of scope: with a 2–3 cycle synchronizer there is no margin to tell 0.5-bit from 1-bit edge spacing, plus preamble lock and CRC32, at 60 MHz. |
@@ -896,8 +899,9 @@ headroom.
 | FIFOs (256 flip-flops), crossbars, host interface | ~0.05 mm² | ~4 % |
 | Total (estimate) | ~0.4–0.45 mm² | ~33–37 % |
 
-The engine logic is an estimate until synthesis. Area is not judged. The headroom
-makes `N_ENG = 4` plausible later: two more macros add 0.186 mm². The two macros
+The engine logic is an estimate until synthesis. Area is not judged. `N_ENG = 4`
+is not realistic in these tiles: an estimated 1.9 times the logic plus 0.186 mm² for two more
+macros leaves about 80 % standard-cell utilization. The two macros
 fit side by side along the bottom edge (2 x 784.48 µm in a 1724 µm wide tile) or
 stacked.
 

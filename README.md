@@ -5,8 +5,8 @@
 A programmable protocol emulator for IHP 130 nm through Tiny Tapeout (8x4
 tiles, 60 MHz). Two small engines bit-bang serial protocols from firmware, and a
 host loads them over SPI. The hardware provides only protocol-agnostic
-primitives. UART, SPI, I2C, 1-Wire, SWD, JTAG, CAN and low-speed USB are
-programs of 5 to 130 rows.
+primitives. UART, SPI, I2C, 1-Wire, PS/2, WS2812, SWD, JTAG, CAN and
+low-speed USB are programs of 4 to 130 rows.
 
 - [Write-up](docs/WRITEUP.md): protocols, the split between firmware and host,
   verification, design trade-offs

@@ -22,6 +22,7 @@ Every protocol is firmware. The repository has programs for:
 - SPI controller and target (modes 0–3);
 - I2C controller and target;
 - 1-Wire;
+- PS/2 receive and WS2812 LED chains;
 - Arm SWD;
 - JTAG;
 - CAN 2.0A;

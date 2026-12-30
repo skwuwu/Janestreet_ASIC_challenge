@@ -1220,3 +1220,86 @@ class HostDrain:
         w = self.board.sys.pop(self.e)
         if w is not None:
             self.words.append(w)
+
+
+# ---------------------------------------------------------------- WS2812B
+
+
+def ws2812_decode(trace, ns_per_cycle=1000 / US):
+    """Decode a WS2812B data line. Returns one byte list per latched LED frame.
+
+    Asserts the WS2812B windows: 0 = 400 ns high, 1 = 800 ns high, low part
+    850 / 450 ns, each +/- 150 ns. A low of 280 us or more latches the frame;
+    one between bits that is longer than its window but far from the latch
+    time (up to half of it) is an underrun that the LEDs tolerate.
+    """
+    frames, bits = [], []
+    e = edges(trace)
+    assert trace[0] == 0 and len(e) % 2 == 0, "line must start and end low"
+    for k in range(0, len(e), 2):
+        high = (e[k + 1] - e[k]) * ns_per_cycle
+        low = ((e[k + 2] if k + 2 < len(e) else len(trace)) - e[k + 1]) * ns_per_cycle
+        bit = int(high > 600)
+        assert abs(high - (800 if bit else 400)) <= 150, f"high time {high:.0f} ns"
+        assert low >= (450 if bit else 850) - 150, f"low time {low:.0f} ns"
+        bits.append(bit)
+        if low >= 280_000:
+            assert len(bits) % 8 == 0, "partial byte latched"
+            frames.append([int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)])
+            bits = []
+        elif low > (450 if bit else 850) + 150:
+            assert len(bits) % 8 == 0, "underrun inside a byte"
+            assert low <= 140_000, f"ambiguous low time {low:.0f} ns"
+    assert not bits, "last frame not latched"
+    return frames
+
+
+# ---------------------------------------------------------------- PS/2
+
+
+def ps2_word(byte):
+    """RX word of a good frame: {stop, odd parity, data, start}."""
+    parity = 1 ^ (bin(byte).count("1") & 1)
+    return 1 << 10 | parity << 9 | byte << 1
+
+
+class Ps2DevicePeer(GenPeer):
+    """Keyboard side of PS/2: open-drain CLK and DAT, DAT changes while CLK is high.
+
+    frames: byte, (byte, n) to stop after n bits, or ("bad", byte) for wrong parity.
+    gap is the time between the last falling edge of a frame and the first of the next.
+    glitch > 0 adds a low pulse of that many cycles in every high phase of CLK.
+    """
+
+    def __init__(self, frames, half, gap=None, glitch=0, clk="uio0", dat="uio1"):
+        super().__init__()
+        self.frames, self.half, self.glitch = frames, half, glitch
+        self.gap = gap if gap is not None else 4 * half
+        self.clk, self.dat = clk, dat
+
+    def proc(self):
+        self.set(self.clk, 1)
+        self.set(self.dat, 1)
+        yield 2 * self.half
+        for fr in self.frames:
+            word, n = None, 11
+            if isinstance(fr, tuple) and fr[0] == "bad":
+                word = ps2_word(fr[1]) ^ 1 << 9
+            elif isinstance(fr, tuple):
+                word, n = ps2_word(fr[0]), fr[1]
+            else:
+                word = ps2_word(fr)
+            for i in range(n):
+                self.set(self.dat, (word >> i) & 1)
+                quarter = self.half // 4
+                yield quarter
+                if self.glitch:
+                    self.set(self.clk, 0)
+                    yield self.glitch
+                    self.set(self.clk, 1)
+                yield self.half - quarter - self.glitch
+                self.set(self.clk, 0)
+                yield self.half
+                self.set(self.clk, 1)
+            self.set(self.dat, 1)
+            yield self.gap - 2 * self.half
