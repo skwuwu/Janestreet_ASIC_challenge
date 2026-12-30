@@ -35,8 +35,6 @@
   "DESIGN_REPAIR_MAX_CAP_PCT": 30,
   "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 25,
   "GRT_DESIGN_REPAIR_MAX_CAP_PCT": 25,
-  "//": "Max slew for repair, below the library limit. In candidate-1 one minimum-size nor3 with a 2.1 ns output slew cost 1.8 ns and set the worst setup slack alone (+0.42 ns; the next endpoint had +1.08 ns).",
-  "MAX_TRANSITION_CONSTRAINT": 1.0,
   "//": "Clock tree leaf buffers drive at most 8 sinks (the max fanout check).",
   "CTS_SINK_CLUSTERING_SIZE": 8,
   "//": "Resizer repairs setup and hold in every signoff corner, not only the typical one.",
