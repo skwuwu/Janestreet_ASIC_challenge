@@ -25,7 +25,7 @@ def ebase(e):
 
 
 def config_words(cfg):
-    """Register image of an assembled EngineConfig, from offset 0x03 up to the IRQ mask."""
+    """Register image of an assembled EngineConfig, from offset 0x03 up to the buffer switches."""
     words = [
         cfg.out_bits | cfg.out_msb << 5 | cfg.fill << 6 | cfg.autopull << 7
         | cfg.in_bits << 8 | cfg.in_msb << 13 | cfg.autopush << 14,
@@ -40,7 +40,7 @@ def config_words(cfg):
                  | (cfg.rl_mode == "equal") << 8 | cfg.rl_len << 9)
     words += [cfg.crc_poly & 0xFFFF, cfg.crc_residue & 0xFFFF]
     words += [r & 0xFFFF for r in cfg.regs]
-    words.append(cfg.irq_mask)
+    words += [cfg.irq_mask, cfg.buf_tx | cfg.buf_rx << 1]
     return words
 
 
@@ -195,6 +195,15 @@ class HostAgent(GenPeer):
         return t.rx
 
     def status(self, e):
+        """(words in, words to pop); with a FIFO extension, at most 4 and 8 at a time."""
+        cfg = self.board.programs[e].config
+        if cfg.buf_tx or cfg.buf_rx:
+            rx = yield from self.txn(read_regs(ebase(e) + 1, 1))
+            s = words_from(rx, 2)[0]
+            rx = yield from self.txn(read_regs(ebase(e) + 0x1D, 1))
+            lv = words_from(rx, 2)[0]
+            return (max(0, (lv & 0xFF) - 251) if cfg.buf_tx else s >> 8 & 7,
+                    min(8, lv >> 8) if cfg.buf_rx else s >> 11 & 7)
         rx = yield from self.txn(read_regs(ebase(e) + 1, 1))
         s = words_from(rx, 2)[0]
         return (s >> 8) & 7, (s >> 11) & 7
@@ -343,6 +352,7 @@ class RtlBoard(Board):
         await RisingEdge(dut.clk)
         if self.lockstep:
             self.model.ui_in, self.model.uio_in = ui, uio
+            self.model.buf.host_read = bool(ev["bre"])
             self.model.step()
             self._mirror(ev)
             if self.compare:
@@ -358,14 +368,18 @@ class RtlBoard(Board):
     def _events(self):
         h = self.top.u_host
         ev = {"ctrl": int(h.ctrl_we.value), "push": int(h.push.value), "pop": int(h.pop.value),
-              "reg": int(h.reg_we.value), "fclr": int(h.flag_clr.value)}
+              "reg": int(h.reg_we.value), "fclr": int(h.flag_clr.value),
+              "bwe": int(h.bmem_we.value), "bre": int(h.bmem_re.value)}
+        if ev["bwe"]:
+            ev["row"], ev["row_data"] = int(h.imem_waddr.value), int(h.imem_wdata.value)
         if ev["ctrl"]:
             ev["run"], ev["restart"] = int(h.ctrl_run.value), int(h.ctrl_restart.value)
         if ev["push"]:
             ev["push_data"] = int(h.push_data.value)
         if ev["pop"]:
-            engs = (self.top.u_eng0, self.top.u_eng1)
-            ev["heads"] = {e: int(engs[e].h_rx_head.value) for e in range(2) if ev["pop"] >> e & 1}
+            heads = str(h.rx_head.value)    # the other engine's half may still be X
+            ev["heads"] = {e: int(heads[16 * (1 - e):16 * (2 - e)], 2) for e in range(2)
+                           if ev["pop"] >> e & 1}
         if ev["reg"]:
             ev["reg_idx"], ev["reg_data"] = int(h.reg_idx.value), int(h.reg_wdata.value)
         return ev
@@ -373,6 +387,8 @@ class RtlBoard(Board):
     def _mirror(self, ev):
         m = self.model
         n = len(m.engines)
+        if ev["bwe"]:
+            m.buf.write_row(ev["row"], ev["row_data"])
         for e in range(n):
             bit = 1 << e
             if ev["push"] & bit:
@@ -390,6 +406,7 @@ class RtlBoard(Board):
                 eng = m.engines[e]
                 if ev["restart"] & bit:
                     eng.restart()
+                    m.buf.restart(e)
                 eng.enabled = bool(ev["run"] & bit)
 
     async def run(self, cycles=None, until=None, limit=2_000_000):

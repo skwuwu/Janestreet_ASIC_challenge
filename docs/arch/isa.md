@@ -317,7 +317,7 @@ filters. Programs handle it in one of two ways:
 
 `a` and `b` index registers: 0–5 = `R0`–`R5`, 6 = `ISR`, 7 = `OSR`. With `IS=1`,
 operand `b` is the zero-extended `IMM8`. This is allowed only for `MOV`, `XOR`,
-`AND` and `MATCH`; elsewhere `IS` must be 0.
+`AND`, `MATCH` and `SEEK`; elsewhere `IS` must be 0.
 
 | Op | Syntax | Effect |
 |---|---|---|
@@ -336,7 +336,7 @@ operand `b` is the zero-extended `IMM8`. This is allowed only for `MOV`, `XOR`,
 | C | `ACC a` | `CRC` control, see below; `b` must be 0 |
 | D | `FLAG a, b` | `a`: 0 clear, 1 set host flag `F[b]` |
 | E | `SIG a, b` | `a`: 0 clear, 1 set global `SIG[b]` (set wins over clear) |
-| F | `CTL a` | `a`: 0 `TRAP off`, 1 `TRAP on`, 2 `STUFF`; 3–7 reserved |
+| F | `CTL a, b` | `a`: 0 `TRAP off`, 1 `TRAP on`, 2 `STUFF`, 3 `SEEK b` (section 8.2); 4–7 reserved |
 
 `ACC a` sub-ops: 0 `CRC <- 0`; 1 `CRC <-` all ones (common CRC preset); 2 invert
 all `w` bits; 3 accumulate on; 4 accumulate off; 5 `CRC <- CRC << 1` without
@@ -392,7 +392,8 @@ RLB <- ~RLB` in equal mode. Examples: USB is ones mode with length 6, CAN is
 equal mode with length 5, and HDLC is ones mode with length 5.
 
 **FIFOs.** Each engine has one TX (host to engine) and one RX (engine to host)
-FIFO, 16 bits x 4 entries each.
+FIFO, 16 bits x 4 entries each. Each of them can be extended by a 255-word ring
+in the buffer memory (section 8.2).
 
 **Flags.** Each engine has `F0`–`F3` (set by firmware), TX underflow, RX
 overflow and a host-side flag for a push into a full TX FIFO. All are sticky,
@@ -401,7 +402,8 @@ and the host clears them with write-1-to-clear.
 **IRQ.** Each engine has a source mask (host register `E+0x1B`) over its seven
 flags, "RX FIFO not empty" and "TX FIFO not full". The chip `IRQ` is the OR over
 engines of the masked sources, registered: it follows a condition one cycle
-later. The output crossbar can route it to any output pin, optionally inverted
+later. With the FIFO extension on, "RX FIFO not empty" means a word is ready for
+the host, and "TX FIFO not full" means the TX ring is less than half full. The output crossbar can route it to any output pin, optionally inverted
 for an active-low line. The level sources let a host sleep until data arrives or
 room appears instead of polling; firmware can raise an interrupt with
 `FLAG set n` on a masked flag.
@@ -432,6 +434,57 @@ The golden model implements these rules, and the RTL must match them.
 10. Loopback inputs (select codes 16–23) pass through the same 2-FF synchronizer
     as pad inputs.
 11. Output inversion applies to `out` only. `uo_out` pins ignore `oe`.
+
+### 8.2 FIFO extension and `SEEK`
+
+Two switches per engine (host register `E+0x1C`, assembler `.buffer tx rx`) put
+a ring of up to 255 words behind the TX and the RX FIFO. The rings live in the
+buffer memory, one quarter each:
+
+| Rows | Ring |
+|---|---|
+| 0–63 | engine 0 TX |
+| 64–127 | engine 0 RX |
+| 128–191 | engine 1 TX |
+| 192–255 | engine 1 RX |
+
+Word `n` of a ring is in row `base + n/4`; word 0 of a row is its first two
+bytes on the host interface. A quarter whose switch is off is free for the host.
+
+- **For the firmware nothing changes.** `PULL`, `PUSH`, autopull, autopush, `TXE`
+  and `RXF` act on the 4-word FIFOs, which hardware refills from and drains into
+  the rings. A refill delivers a word every 3 cycles when the memory is free.
+- **For the host** the push and pop commands are the same. A push into a full TX
+  ring is dropped and sets the flag at bit 6. RX overflow happens when the ring
+  and the FIFO are both full (259 words).
+- **Switched off**, which is the reset state, the host reaches the 4-word FIFOs
+  directly.
+- **Restart** empties the rings and sets their pointers to 0. Change the switches
+  only while the engine is stopped, and restart it afterwards.
+
+**`SEEK b`** empties the 4-word TX FIFO and moves the read position of the TX ring
+to word `b[7:0]`, a register or an immediate. The next word the engine pulls is
+the one at that position, and reading goes on from there up to the last word the
+host pushed. `TXE` is true in the next cycle and becomes false 5 cycles after the
+`SEEK` row if the memory is free. This covers two uses:
+
+- **Prepared replies.** The host pushes several messages once. Firmware picks one
+  with `SEEK` as soon as it knows which is needed, without the host.
+- **Retransmission.** The host puts the ring position of a frame into its header
+  word. Firmware keeps it in a register and seeks back when the frame fails.
+
+Rules:
+
+1. A word that would enter the TX FIFO in the cycle of the `SEEK` row is dropped.
+2. `SEEK` does not touch the OSR. With autopull, the OSR may hold an old word;
+   `CLR OSR` in the row after `SEEK` drops it.
+3. The ring counts as full when its level, write position minus read position,
+   is 255. The hardware does not protect words the engine has already read. A
+   host that wants them replayed must not write that far.
+4. With the switch off, `SEEK` only empties the TX FIFO.
+
+The memory has one port. Each cycle it serves the first of: a host write, a host
+row read, an RX drain, a TX refill, a fetch for the host.
 
 ## 9. IO conditioning and derived limits
 
@@ -578,8 +631,8 @@ period >= 6 clock cycles at 60 MHz).
 | `0x40` | addr, then 8 bytes per row | Write the buffer memory, auto-increment |
 | `0x41` | addr, then read 8 bytes per row | Read the buffer memory, auto-increment |
 
-The buffer memory is a third 256 x 64 SRAM macro. Only the host reaches it so
-far. A read fetches the next row ahead, so after the last requested byte MISO
+The buffer memory is a third 256 x 64 SRAM macro, shared with the FIFO
+extension (section 8.2). The host may read and write it at any time. A read fetches the next row ahead, so after the last requested byte MISO
 may show data of a row that was never written.
 
 Registers are 16 bits, sent high byte first. Unlisted addresses read as 0 and
@@ -603,6 +656,8 @@ ignore writes.
 | `E+0x14` | CRC residue | |
 | `E+0x15`–`0x1A` | `R0`–`R5` | Read returns the live register |
 | `E+0x1B` | IRQ mask | `[6:0]` flags as in `E+0x02`, `[7]` RX FIFO not empty, `[8]` TX FIFO not full |
+| `E+0x1C` | FIFO extension | `[0]` TX, `[1]` RX |
+| `E+0x1D` | Ring levels (read only) | `[7:0]` TX, `[15:8]` RX; the 4-word FIFOs are not included |
 
 `E = 0x20 + 0x20*e`. Configuration registers are meant to change only while the
 engine is stopped; `R0`–`R5` may be written at any time.

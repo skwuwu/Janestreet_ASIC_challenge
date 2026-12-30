@@ -57,7 +57,7 @@ option (output inversion for the CAN TX pin, which the hardware already had).
 Five layers, each with a different job. Every layer runs in CI on every push.
 
 1. **Golden model** (`sw/asm/model.py`). A cycle-accurate Python model of the
-   ISA and the host interface. The pytest suite (156 tests, `sw/tests`) runs
+   ISA and the host interface. The pytest suite (162 tests, `sw/tests`) runs
    every program against a behavioral model of the far end:
    - a UART peer, SPI peers and I2C peers;
    - a 1-Wire device, a PS/2 keyboard and an SW-DP;

@@ -18,7 +18,7 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_usb import rx_words
 from sw.tests.test_jtag import RESET_TO_IDLE, dr_scan, ir_scan
-from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, random_case
+from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, fill_buffer, random_case
 from sw.asm import isa
 from tre_tb import SUITE_COVERAGE, Coverage, HostAgent, JitterSpiHost, ebase, make_board, read_regs, words_from, write_regs
 
@@ -359,6 +359,77 @@ async def test_buffer_memory(dut):
     await check(0x80, 1)
 
 
+# Engine 0 moves every TX word to the RX side while `go` is high. A word with
+# bit 15 set makes it replay the ring from the address in the low byte, once.
+ECHO = """
+.shift out=msb obits=16 in=msb ibits=16
+.pin GO 0 ui0
+.buffer tx rx
+.reg R1 1
+next:   WAIT GO
+        WAIT !TXE, PULL
+        -> seek if S
+        MOV ISR, OSR
+        PUSH -> next
+seek:   DEC R1
+        -> next if !Z                   ; the second time: skip it
+        MOV R0, OSR
+        SEEK R0 -> next
+"""
+
+
+@cocotb.test()
+async def test_fifo_extension(dut):
+    """TX and RX rings: a full TX ring drops and flags the push, words come back
+    in order across the ring wrap, SEEK replays, a restart empties both rings."""
+    rng = random.Random(3)
+    b = await make_board(dut, [assemble(ECHO)])
+    b.level["ui0"] = 0
+    await b.load_all()
+    await b.start(mask=1)
+
+    async def push(words):
+        await b.host_do([0x10] + sum(([w >> 8, w & 0xFF] for w in words), []))
+
+    async def pop(n):
+        return words_from(await b.host_do([0x20] + [0] * (2 * n)), 1)
+
+    async def levels():
+        v = words_from(await b.host_do(read_regs(ebase(0) + 0x1D, 1)), 2)[0]
+        return v & 0xFF, v >> 8
+
+    # engine held: 4 words in its FIFO, 255 in the ring, the next is dropped
+    sent = [rng.randrange(0x8000) for _ in range(259)]
+    await push(sent)
+    assert await levels() == (255, 0)
+    assert words_from(await b.host_do(read_regs(ebase(0) + 2, 1)), 2) == [0]
+    await push([0x7777])
+    assert await levels() == (255, 0)
+    assert words_from(await b.host_do(read_regs(ebase(0) + 2, 1)), 2) == [0x40]
+    # released: everything moves to the RX side (255 in the ring, 4 in the FIFO)
+    b.level["ui0"] = 1
+    await b.run(6000)
+    assert await levels() == (0, 255)
+    assert await pop(259) == sent
+    assert await pop(1) == [0] and await levels() == (0, 0)
+    # the write pointer has wrapped to 3: 20 words, then back to the first of them
+    more = [rng.randrange(0x8000) for _ in range(20)]
+    await push(more + [0x8003])
+    await b.run(2000)
+    assert await levels() == (0, 40)
+    assert await pop(40) == more * 2
+    # restart: both rings empty, the ring starts at 0 again
+    b.level["ui0"] = 0
+    await b.run(10)
+    await push(more)
+    await b.start(mask=1)
+    assert await levels() == (0, 0)
+    b.level["ui0"] = 1
+    await push(more[:3])
+    await b.run(500)
+    assert await pop(4) == more[:3] + [0]
+
+
 # Every row writes a register or a flag, and every ~170 cycles the engine moves
 # one word through each FIFO, so host writes, flag clears, pushes and pops land
 # on the same cycle as the engine's own update.
@@ -470,6 +541,7 @@ async def test_fuzz_lockstep(dut):
         rng, progs = random_case(seed)
         b = await make_board(dut, progs)
         await b.load_all()
+        fill_buffer(b, rng)
         driven = {p for prog in progs for p in prog.config.outputs if p.startswith("uio")}
         noise = [f"ui{i}" for i in range(8) if f"ui{i}" not in HOST_PINS] + \
                 [f"uio{i}" for i in range(8) if f"uio{i}" not in driven]

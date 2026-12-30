@@ -1,7 +1,7 @@
 # Formal verification
 
 SymbiYosys proofs of the engine FIFOs, safety invariants of the engine's
-execute core, and the SPI host interface. Each property file is included at the end of
+execute core, the FIFO extension, and the SPI host interface. Each property file is included at the end of
 its module under `` `ifdef FORMAL ``, so the synthesized netlist is unchanged.
 
 ```bash
@@ -9,6 +9,7 @@ source env.sh
 cd formal
 sby -f engine.sby prove cover   # about 30 s
 sby -f host.sby prove cover     # about 3 min
+sby -f buf.sby prove cover      # a few seconds
 ```
 
 CI runs the same commands (`.github/workflows/formal.yaml`).
@@ -32,10 +33,31 @@ Proven by k-induction (depth 8):
 - **Order and integrity.** The solver picks any one word as it enters. It stays
   unchanged in the FIFO and leaves after exactly the words that entered before
   it.
-- **Restart** empties both FIFOs.
+- **Restart** empties both FIFOs, and `SEEK` empties the TX FIFO.
 
 Covers reach a full FIFO and the pop of a tracked word at full depth, for both
 directions.
+
+## FIFO extension (`buf.sby`, `tre_buf_props.vh`)
+
+The top is `tre_buf`, the memory arbiter and the ring pointers of both engines.
+The engine FIFO levels, host strobes and `SEEK` are free, under these
+assumptions: one host strobe at a time (proven for `tre_host`), strobes not in
+consecutive cycles, FIFO levels that only this module raises (TX) or lowers (RX),
+and constant switches. The memory is one word at a solver-chosen address; reads
+of other words return anything. Proven by k-induction (depth 8):
+
+- One memory access per cycle. A stream reads and writes only its own ring.
+- Every word delivered to an engine or to the host is the content of the ring
+  position it stands for. Positions advance by one per word, or start at the
+  `SEEK` target. Nothing read before a `SEEK` or restart is delivered after it.
+- No push into a full engine FIFO. A push into a full ring is dropped and flagged.
+  A drained word never overwrites one the host has not taken.
+- With a switch off, that direction is a plain connection.
+
+Fourteen deliberate faults in `tre_buf` (kill terms, busy checks, full checks, word
+select, pointers, head registers, port priority) and one in the engine's `SEEK`
+flush all make a proof fail.
 
 ## Engine safety invariants (`engine.sby`, `tre_engine_props.vh`)
 

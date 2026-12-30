@@ -51,6 +51,8 @@ class Engine:
         self.rxf = deque()
         self.hw_flags = {"tx_underflow": 0, "rx_overflow": 0}
         self.hfull = 0                  # host pushed into a full TX FIFO
+        self.flushed = False            # SEEK executed in this cycle
+        self.seek = None                # SEEK of the previous cycle: new TX ring position
         self.cycles = 0
         self.rows_executed = 0
 
@@ -324,11 +326,133 @@ class Engine:
                     self.rl = 0
                 else:
                     self.rl, self.rlb = 1, self.rlb ^ 1
+            elif a == isa.CTL_SEEK:
+                self.txf.clear()
+                self.flushed = True
+                self.seek = bval & 0xFF
 
         self.pc = next_pc
         self.last = {"executed": executed, "trap": trap_taken, "decided": decided,
                      "op": f["dp_op"] if executed else None, "tmr": f["tmr"] if executed else None}
         return sig_set, sig_clr
+
+
+class Buffer:
+    """FIFO extension (docs/arch/isa.md section 8.2, src/tre_buf.v), cycle accurate:
+    a TX and an RX ring per engine in one single-port memory of 1024 words, one
+    access per cycle. Reads take three cycles: access, word select, delivery."""
+
+    def __init__(self, engines):
+        self.engines = engines
+        self.mem = [0] * isa.BUF_WORDS
+        n = len(engines)
+        self.tx_wr, self.tx_rd, self.rx_wr, self.rx_rd = [0] * n, [0] * n, [0] * n, [0] * n
+        self.hold = [deque() for _ in range(n)]     # first two words of the RX ring, for the host
+        self.slot = None                # host write waiting for the port: (address, words)
+        self.r1 = self.r2 = None        # reads in flight: (rx, engine, word)
+        self.host_read = False          # a host row read takes the port in this cycle
+        self.tx_full = [False] * n      # as of the start of the last cycle
+
+    @staticmethod
+    def base(e, rx):
+        return (e * 2 + rx) * isa.RING_WORDS
+
+    def tx_level(self, e):
+        return (self.tx_wr[e] - self.tx_rd[e]) % isa.RING_WORDS
+
+    def rx_level(self, e):
+        return (self.rx_wr[e] - self.rx_rd[e]) % isa.RING_WORDS
+
+    def restart(self, e):
+        self.tx_wr[e] = self.tx_rd[e] = self.rx_wr[e] = self.rx_rd[e] = 0
+        self.hold[e].clear()
+        for r in ("r1", "r2"):
+            if getattr(self, r) and getattr(self, r)[1] == e:
+                setattr(self, r, None)
+
+    # ---- host strobes, after the step of their cycle
+    def push(self, e, word):
+        if self.tx_full[e]:
+            return False
+        self.flush_slot()
+        self.slot = (self.base(e, 0) + self.tx_wr[e], [word & isa.WORD_MASK])
+        self.tx_wr[e] = (self.tx_wr[e] + 1) % isa.RING_WORDS
+        self.tx_full[e] = self.tx_level(e) == isa.RING_WORDS - 1
+        return True
+
+    def pop(self, e):
+        if not self.hold[e]:
+            return None
+        self.rx_rd[e] = (self.rx_rd[e] + 1) % isa.RING_WORDS
+        return self.hold[e].popleft()
+
+    def flush_slot(self):
+        """Two host writes in one cycle: only behavioral test hosts do that."""
+        if self.slot:
+            addr, words = self.slot
+            self.mem[addr:addr + len(words)] = words
+            self.slot = None
+
+    def write_row(self, row, value):
+        self.flush_slot()
+        self.slot = (4 * row, [value >> 16 * (3 - k) & isa.WORD_MASK for k in range(4)])
+
+    # ---- one cycle
+    def request(self):
+        """The access of this cycle, from the state at its start: (kind, engine)."""
+        if self.slot:
+            return "slot", None
+        if self.host_read:
+            return "host", None
+        n = range(len(self.engines))
+        busy = [r[:2] for r in (self.r1, self.r2) if r]
+        for e in n:
+            if self.engines[e].cfg.buf_rx and self.engines[e].rxf \
+                    and self.rx_level(e) < isa.RING_WORDS - 1:
+                return "drain", e
+        for e in n:
+            if self.engines[e].cfg.buf_tx and len(self.engines[e].txf) < isa.FIFO_DEPTH \
+                    and self.tx_level(e) and (0, e) not in busy:
+                return "refill", e
+        for e in n:
+            if self.engines[e].cfg.buf_rx and self.rx_level(e) > len(self.hold[e]) < 2 \
+                    and (1, e) not in busy:
+                return "fetch", e
+        return None, None
+
+    def begin(self):
+        """Before the engines step: everything decided on the state at the start."""
+        self.req = self.request()
+        self.seeks = [e.seek for e in self.engines]
+        self.tx_full = [self.tx_level(e) == isa.RING_WORDS - 1 for e in range(len(self.engines))]
+
+    def end(self):
+        """After the engines step: move the words."""
+        kind, e = self.req
+        mod = isa.RING_WORDS
+        if self.r2:                                 # delivery
+            rx, re, w = self.r2
+            if rx:
+                self.hold[re].append(w)
+            elif self.seeks[re] is None and not self.engines[re].flushed:
+                self.engines[re].txf.append(w)
+        self.r2, self.r1 = self.r1, None
+        if kind == "slot":
+            self.flush_slot()
+        elif kind == "drain":
+            self.mem[self.base(e, 1) + self.rx_wr[e]] = self.engines[e].rxf.popleft()
+            self.rx_wr[e] = (self.rx_wr[e] + 1) % mod
+        elif kind == "refill":
+            self.r1 = (0, e, self.mem[self.base(e, 0) + self.tx_rd[e]])
+            self.tx_rd[e] = (self.tx_rd[e] + 1) % mod
+        elif kind == "fetch":
+            self.r1 = (1, e, self.mem[self.base(e, 1) + (self.rx_rd[e] + len(self.hold[e])) % mod])
+        for i, a in enumerate(self.seeks):
+            if a is not None:                       # drop reads of the old position
+                self.tx_rd[i] = a
+                self.r1 = None if self.r1 and self.r1[:2] == (0, i) else self.r1
+                self.r2 = None if self.r2 and self.r2[:2] == (0, i) else self.r2
+        self.host_read = False
 
 
 class System:
@@ -338,6 +462,7 @@ class System:
         if not 1 <= len(programs) <= isa.MAX_ENGINES:
             raise ValueError("1-4 engines")
         self.engines = [Engine(p, i) for i, p in enumerate(programs)]
+        self.buf = Buffer(self.engines)
         self.sig = 0
         self.sync1 = [0] * 24
         self.sync2 = [0] * 24
@@ -358,6 +483,7 @@ class System:
         for i in idx or range(len(self.engines)):
             e = self.engines[i]
             e.restart()
+            self.buf.restart(i)
             e.enabled = True
 
     def stop(self, *idx):
@@ -365,6 +491,12 @@ class System:
             self.engines[i].enabled = False
 
     def push(self, e, word):
+        if self.engines[e].cfg.buf_tx:
+            ok = self.buf.push(e, word)
+            self.engines[e].hfull |= not ok
+            return ok
+        if self.engines[e].flushed:     # arrives in the cycle of a SEEK
+            return False
         f = self.engines[e].txf
         if len(f) >= isa.FIFO_DEPTH:
             self.host_flags["tx_full"] = 1
@@ -374,6 +506,8 @@ class System:
         return True
 
     def pop(self, e):
+        if self.engines[e].cfg.buf_rx:
+            return self.buf.pop(e)
         f = self.engines[e].rxf
         return f.popleft() if f else None
 
@@ -400,11 +534,13 @@ class System:
             eng.hfull = 0
 
     def irq_level(self):
-        """OR over engines of masked flags, RX FIFO not empty, TX FIFO not full."""
+        """OR over engines of masked flags, a word for the host, room for host words."""
         for e, eng in enumerate(self.engines):
             m = eng.cfg.irq_mask
-            if (self.flags(e) & m & 0x7F or m >> 7 & 1 and eng.rxf
-                    or m >> 8 & 1 and len(eng.txf) < isa.FIFO_DEPTH):
+            rx = self.buf.hold[e] if eng.cfg.buf_rx else eng.rxf
+            tx = self.buf.tx_level(e) < isa.RING_WORDS // 2 if eng.cfg.buf_tx \
+                else len(eng.txf) < isa.FIFO_DEPTH
+            if self.flags(e) & m & 0x7F or m >> 7 & 1 and rx or m >> 8 & 1 and tx:
                 return 1
         return 0
 
@@ -439,6 +575,9 @@ class System:
     # ---- clock --------------------------------------------------------------
     def step(self):
         irq = self.irq_level()
+        self.buf.begin()
+        for e in self.engines:
+            e.flushed, e.seek = False, None
         sig_set = sig_clr = 0
         uo = self.uo_out()
         level_sets = [e.levels(self.sync2) for e in self.engines]
@@ -449,6 +588,7 @@ class System:
                 sig_clr |= c
         for e, lv in zip(self.engines, level_sets):
             e.update_inputs(self.sync2, lv)
+        self.buf.end()
         self.sig = (self.sig & ~sig_clr) | sig_set
         pads = [(self.ui_in >> i) & 1 for i in range(8)] + \
                [(self.uio_in >> i) & 1 for i in range(8)] + \

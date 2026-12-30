@@ -6,7 +6,7 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = project.v tre_engine.v tre_host.v imem.v sram_bb.v
+PROJECT_SOURCES = project.v tre_engine.v tre_host.v tre_buf.v imem.v sram_bb.v
 SRAM_MODELS = $(PWD)/ihp_sram/RM_IHPSG13_1P_core_behavioral_bm_bist.v \
               $(PWD)/ihp_sram/RM_IHPSG13_1P_256x64_c2_bm_bist.v
 

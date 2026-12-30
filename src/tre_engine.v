@@ -31,9 +31,12 @@ module tre_engine (
     input  wire [15:0] h_reg_wdata,
     input  wire [6:0]  h_flag_clr,
     input  wire        h_push,
+    input  wire        h_drop,
     input  wire [15:0] h_push_data,
     input  wire        h_pop,
     output wire [15:0] h_rx_head,
+    output reg         seek,          // SEEK executed last cycle: move the TX ring
+    output reg  [7:0]  seek_addr,
 
     output wire [7:0]  imem_addr,
     input  wire [63:0] row,
@@ -217,7 +220,7 @@ module tre_engine (
   reg [4:0]  n_oc, n_ic;
   reg [3:0]  n_rl, n_flags;
   reg [95:0] n_r;
-  reg        executed, tx_pop, rx_push, autopull, autopush;
+  reg        executed, tx_pop, rx_push, autopull, autopush, tx_flush;
   reg [15:0] rx_data, bval, res, cap, a_val;
   reg        sv, x;
   wire [2:0] tmr_m1 = f_tmr - 3'd1;
@@ -244,7 +247,7 @@ module tre_engine (
     n_rl = rl; n_rlb = rlb; n_z = z; n_out = out; n_oe = oe; n_flags = flags;
     n_trap = trap_armed; n_r = regs; n_txu = txu; n_rxo = rxo;
     executed = 1'b0; tx_pop = 1'b0; rx_push = 1'b0; rx_data = 16'h0000;
-    autopull = 1'b0; autopush = 1'b0; bval = 16'h0000; res = 16'h0000; cap = 16'h0000;
+    autopull = 1'b0; autopush = 1'b0; tx_flush = 1'b0; bval = 16'h0000; res = 16'h0000; cap = 16'h0000;
     a_val = 16'h0000; sv = 1'b0; x = 1'b0;
     sig_set = 4'd0; sig_clr = 4'd0;
 
@@ -407,7 +410,7 @@ module tre_engine (
             else if (f_a == 3'd2) begin
               if (!rl_equal) n_rl = 4'd0;
               else begin n_rl = 4'd1; n_rlb = ~n_rlb; end
-            end
+            end else if (f_a == 3'd3) tx_flush = 1'b1;
           end
           default: ;
         endcase
@@ -420,7 +423,9 @@ module tre_engine (
 
   // ------------------------------------------------------------ registers
   wire [2:0] tx_after_pop = tx_n - {2'd0, tx_pop};
-  wire host_push_ok = h_push && (tx_after_pop != 3'd4);
+  // SEEK empties the TX FIFO; a word that arrives in the same cycle is dropped.
+  wire tx_room = (tx_after_pop != 3'd4);
+  wire host_push_ok = h_push && tx_room && !tx_flush;
   wire host_pop_ok  = h_pop && (rx_n != 3'd0);
   wire restart = ctrl_we && ctrl_restart;
   integer k;
@@ -477,6 +482,7 @@ module tre_engine (
       txu <= 1'b0;
       rxo <= 1'b0;
       hfull <= 1'b0;
+      seek <= 1'b0;
       tx_rd <= 2'd0;
       tx_n <= 3'd0;
       rx_rd <= 2'd0;
@@ -503,17 +509,20 @@ module tre_engine (
       txu <= n_txu & ~h_flag_clr[4];
       rxo <= n_rxo & ~h_flag_clr[5];
       if (h_flag_clr[6]) hfull <= 1'b0;
-      else if (h_push && !host_push_ok) hfull <= 1'b1;
+      else if (h_drop || (h_push && !tx_room && !tx_flush)) hfull <= 1'b1;
 
       if (tx_pop) tx_rd <= tx_rd + 2'd1;
       if (host_push_ok) txf[tx_rd + tx_n[1:0]] <= h_push_data;
-      tx_n <= tx_n - {2'd0, tx_pop} + {2'd0, host_push_ok};
+      tx_n <= tx_flush ? 3'd0 : tx_n - {2'd0, tx_pop} + {2'd0, host_push_ok};
+      seek <= tx_flush;
 
       if (rx_push) rxf[rx_rd + rx_n[1:0]] <= rx_data;
       if (host_pop_ok) rx_rd <= rx_rd + 2'd1;
       rx_n <= rx_n + {2'd0, rx_push} - {2'd0, host_pop_ok};
     end
   end
+
+  always @(posedge clk) if (tx_flush) seek_addr <= bval[7:0];
 
 `ifdef FORMAL
   // Formal properties (formal/), not part of synthesis.

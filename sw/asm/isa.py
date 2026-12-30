@@ -7,6 +7,8 @@ MAX_ENGINES = 4
 NUM_VPINS = 8
 NUM_REGS = 6
 FIFO_DEPTH = 4
+BUF_WORDS = 1024                # buffer memory: 256 rows of four 16-bit words
+RING_WORDS = 256                # per engine and direction; a ring holds at most 255 words
 WORD_MASK = 0xFFFF
 
 # name: (lsb, width)
@@ -102,7 +104,7 @@ IMM_OPS = {OP_MOV, OP_XOR, OP_AND, OP_MATCH}
 
 ACC_CLR, ACC_SET, ACC_INV, ACC_ON, ACC_OFF, ACC_SHIFT = range(6)
 ACC_NAMES = {"clr": ACC_CLR, "set": ACC_SET, "inv": ACC_INV, "on": ACC_ON, "off": ACC_OFF, "shift": ACC_SHIFT}
-CTL_TRAP_OFF, CTL_TRAP_ON, CTL_STUFF = range(3)
+CTL_TRAP_OFF, CTL_TRAP_ON, CTL_STUFF, CTL_SEEK = range(4)
 
 # Register operand indices
 REG_ISR = 6
@@ -147,12 +149,12 @@ def validate(word):
         raise EncodingError("reserved bits [63:58] must be zero")
     if not f["is"] and f["imm"]:
         raise EncodingError("IMM8 must be zero when IS=0")
-    if f["is"] and f["dp_op"] not in IMM_OPS:
-        raise EncodingError("IS is allowed only with MOV, XOR, AND, MATCH")
+    if f["is"] and f["dp_op"] not in IMM_OPS and not (f["dp_op"] == OP_CTL and f["dp_a"] == CTL_SEEK):
+        raise EncodingError("IS is allowed only with MOV, XOR, AND, MATCH, SEEK")
     if f["dp_op"] == OP_ACC and (f["dp_a"] > ACC_SHIFT or f["dp_b"]):
         raise EncodingError("ACC: sub-op 6-7 reserved and b must be 0")
-    if f["dp_op"] == OP_CTL and f["dp_a"] > CTL_STUFF:
-        raise EncodingError("CTL: sub-ops 3-7 reserved")
+    if f["dp_op"] == OP_CTL and f["dp_a"] > CTL_SEEK:
+        raise EncodingError("CTL: sub-ops 4-7 reserved")
     for key in ("w_pred", "br_pred"):
         if f[key] > P_LAST_DEFINED:
             raise EncodingError(f"{key}: predicate 0x{f[key]:02x} reserved")

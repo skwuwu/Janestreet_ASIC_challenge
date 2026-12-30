@@ -1,0 +1,22 @@
+# FIFO extension: memory arbiter, ring occupancy, order and integrity of the
+# words of both directions, for every host, engine and SEEK behavior.
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 8
+cover: mode cover
+cover: depth 24
+
+[engines]
+smtbmc yices
+
+[script]
+read -formal -DFORMAL tre_buf.v
+prep -top tre_buf
+
+[files]
+../src/tre_buf.v
+tre_buf_props.vh

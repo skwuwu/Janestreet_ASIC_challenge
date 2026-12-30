@@ -70,12 +70,12 @@ def random_row(rng, n_rows, pc, live=()):
         if op == isa.OP_ACC:
             f["dp_a"], f["dp_b"] = rng.randint(0, isa.ACC_SHIFT), 0
         elif op == isa.OP_CTL:          # mostly arm the trap: it gets stalled engines moving
-            f["dp_a"] = isa.CTL_TRAP_ON if rng.random() < 0.6 else rng.randint(0, isa.CTL_STUFF)
+            f["dp_a"] = isa.CTL_TRAP_ON if rng.random() < 0.6 else rng.randint(0, isa.CTL_SEEK)
         elif op in (isa.OP_FLAG, isa.OP_SIG):
             f["dp_a"], f["dp_b"] = rng.randint(0, 1), rng.randint(0, 3)
         elif op == isa.OP_MATCH:
             f["dp_a"] = rng.randrange(isa.NUM_REGS)
-        if op in isa.IMM_OPS and rng.random() < 0.4:
+        if (op in isa.IMM_OPS or op == isa.OP_CTL and f["dp_a"] == isa.CTL_SEEK) and rng.random() < 0.4:
             f["is"], f["imm"] = 1, rng.randint(0, 255)
         if rng.random() < P_BRANCH_NEVER:
             f["br_pred"], f["br_inv"] = isa.P_TRUE, 1
@@ -123,6 +123,7 @@ def random_config(rng, n_rows):
     # level sources (RX not empty, TX not full) and single flags toggle the
     # IRQ often; a random mask is usually stuck high on some sticky flag
     c.irq_mask = rng.choice([1 << 7, 1 << 8, 1 << rng.randrange(7), rng.randrange(1 << 9)])
+    c.buf_tx, c.buf_rx = rng.random() < 0.5, rng.random() < 0.5
     return c
 
 
@@ -223,6 +224,16 @@ class HostChaos(HostAgent):
             yield 1000
 
 
+def fill_buffer(board, rng):
+    """Random words in the buffer memory of the chip and the model: a SEEK can
+    reach words that no host wrote, and those are X in simulation."""
+    mem = board.top.u_buf.i_sram.i_SRAM_1P_behavioral_bm_bist.memory
+    words = board.model.buf.mem
+    words[:] = [rng.randint(0, 0xFFFF) for _ in words]
+    for row in range(256):
+        mem[row].value = int("".join(f"{w:04x}" for w in words[4 * row:4 * row + 4]), 16)
+
+
 async def check_state(board):
     """Read stopped-engine state over the host and compare it with the model."""
     m = board.model
@@ -233,8 +244,10 @@ async def check_state(board):
         regs = words_from(rx, 2)
         want_status = eng.pc | len(eng.txf) << 8 | len(eng.rxf) << 11 | int(eng.enabled) << 14
         want_flags = m.flags(e)
-        got = (status, flags, regs)
+        rx = await board.host_do(read_regs(ebase(e) + 0x1D, 1))
+        want_status |= (m.buf.tx_level(e) | m.buf.rx_level(e) << 8) << 16
+        got = (status | words_from(rx, 2)[0] << 16, flags, regs)
         want = (want_status, want_flags, [r & 0xFFFF for r in eng.r])
-        assert got == want, (f"engine {e} state: RTL status={status:#06x} flags={flags:#04x} "
+        assert got == want, (f"engine {e} state: RTL levels/status={got[0]:#010x} flags={flags:#04x} "
                              f"regs={[hex(r) for r in regs]} / model status={want_status:#06x} "
                              f"flags={want_flags:#04x} regs={[hex(r) for r in want[2]]}")

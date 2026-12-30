@@ -13,7 +13,7 @@
 //     an empty TX FIFO and a PUSH into a full RX FIFO set theirs.
 //   - Order and integrity: any one word, picked by the solver, leaves the FIFO
 //     unchanged and after exactly the words that entered before it.
-//   - Restart empties both FIFOs.
+//   - Restart empties both FIFOs, SEEK empties the TX FIFO.
 
   reg f_past_valid = 1'b0;
   always @(posedge clk) f_past_valid <= 1'b1;
@@ -35,10 +35,13 @@
       if ($past(restart)) begin
         assert (tx_n == 3'd0 && rx_n == 3'd0);
       end else begin
-        assert (tx_n == $past(tx_n) - $past(tx_pop) + $past(host_push_ok));
+        if ($past(tx_flush)) assert (tx_n == 3'd0);
+        else assert (tx_n == $past(tx_n) - $past(tx_pop) + $past(host_push_ok));
+        assert (seek == $past(tx_flush));
+        if (seek) assert (seek_addr == $past(bval[7:0]));
         assert (rx_n == $past(rx_n) + $past(rx_push) - $past(host_pop_ok));
         // flags
-        if ($past(h_push && !host_push_ok && !h_flag_clr[6])) assert (hfull);
+        if ($past((h_drop || (h_push && !host_push_ok && !tx_flush)) && !h_flag_clr[6])) assert (hfull);
         if ($past(enabled && executed && f_op == OP_PULL && !autopull && txe && !h_flag_clr[4]))
           assert (txu);
         if ($past(enabled && executed && f_op == OP_PUSH && !autopush && rxf_full && !h_flag_clr[5]))
@@ -53,7 +56,7 @@
   reg [15:0] f_td;              // its value
   reg [2:0]  f_tp;              // words ahead of it
   always @(posedge clk) begin
-    if (!rst_n || restart) begin
+    if (!rst_n || restart || tx_flush) begin
       f_tt <= 1'b0;
     end else if (f_tt) begin
       if (tx_pop) begin
@@ -147,6 +150,7 @@
       // SIG: only on a SIG row, one bit, never set and clear together
       if (sig_set != 4'd0 || sig_clr != 4'd0) assert (executed && f_op == OP_SIG);
       assert ($onehot0({sig_set, sig_clr}));
+      if (tx_flush) assert (executed && f_op == OP_CTL && f_a == 3'd3);
     end
   end
 

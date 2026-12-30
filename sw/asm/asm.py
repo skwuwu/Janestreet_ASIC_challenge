@@ -22,6 +22,7 @@ Directives (engine configuration, one per line):
     .irq [EVENT ...] [pin=PHYS] [inv]
                              IRQ sources of this engine: f0-f3, txu, rxo, hfull, rx (RX FIFO
                              not empty), tx (TX FIFO not full); pin routes the chip IRQ to PHYS
+    .buffer [tx] [rx]        extend this engine's TX and/or RX FIFO with a 255-word ring
     .entry LABEL
 """
 
@@ -73,6 +74,8 @@ class EngineConfig:
     rl_len: int = 8
     resync_pred: int | None = None
     irq_mask: int = 0                            # flags [6:0], RX not empty [7], TX not full [8]
+    buf_tx: bool = False                         # TX / RX FIFO extension
+    buf_rx: bool = False
     regs: list = field(default_factory=lambda: [0] * isa.NUM_REGS)
 
     def to_dict(self):
@@ -305,6 +308,11 @@ class _Assembler:
                 cfg.outputs[phys] = ("irq", bool(o.get("inv")))
             elif o.get("inv"):
                 raise AsmError("inv needs pin=", line)
+        elif d == ".buffer":
+            if not args or set(args) - {"tx", "rx"}:
+                raise AsmError(".buffer [tx] [rx]", line)
+            cfg.buf_tx |= "tx" in args
+            cfg.buf_rx |= "rx" in args
         elif d == ".entry":
             self.pending_entry = (args[0], line)
         else:
@@ -400,6 +408,15 @@ class _Assembler:
             need(0)
             f["dp_op"] = isa.OP_CTL
             f["dp_a"] = isa.CTL_STUFF
+        elif mn == "SEEK":
+            need(1)
+            f["dp_op"] = isa.OP_CTL
+            f["dp_a"] = isa.CTL_SEEK
+            kind, b = self.operand(ops[0], line, allow_imm=True)
+            if kind == "imm":
+                f["is"], f["imm"] = 1, b
+            else:
+                f["dp_b"] = b
         else:
             return False
         return True
@@ -451,7 +468,7 @@ class _Assembler:
                 continue
             if have["dp"] and item.split()[0].upper() in (
                     "SHO", "SHI", "SHX", "PULL", "PUSH", "MOV", "XOR", "AND", "DEC", "MATCH", "CLR",
-                    "ACC", "FLAG", "SIG", "TRAP", "STUFF"):
+                    "ACC", "FLAG", "SIG", "TRAP", "STUFF", "SEEK"):
                 raise AsmError("two datapath ops", line)
             if self.dp(item, f, line):
                 have["dp"] = True

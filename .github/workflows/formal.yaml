@@ -20,6 +20,9 @@ jobs:
       - name: SPI host interface (k-induction proof and cover)
         run: cd formal && sby -f host.sby prove cover
 
+      - name: FIFO extension (k-induction proof and cover)
+        run: cd formal && sby -f buf.sby prove cover
+
       - name: Upload formal results
         if: success() || failure()
         uses: actions/upload-artifact@v7
