@@ -165,6 +165,7 @@ module tre_buf (
 
   // Datapath registers, no reset. sl_* loads only on a host strobe, next to the
   // macro, so the SPI side never drives the 64 data pins directly.
+  integer j;
   always @(posedge clk) begin
     if (bmem_we) begin
       sl_addr <= bmem_waddr;
@@ -181,11 +182,11 @@ module tre_buf (
     r2_tx <= r1_tx;
     r2_e  <= r1_e;
     if (r1_v) r2_data <= m_dout[{~r1_w, 4'd0} +: 16];
-    for (i = 0; i < 2; i = i + 1) begin
-      if (rx_out[i]) hold0[i] <= hold1[i];
-      if (rx_in[i]) begin
-        if (hn[i] == {1'b0, rx_out[i]}) hold0[i] <= r2_data;
-        else hold1[i] <= r2_data;
+    for (j = 0; j < 2; j = j + 1) begin
+      if (rx_out[j]) hold0[j] <= hold1[j];
+      if (rx_in[j]) begin
+        if (hn[j] == {1'b0, rx_out[j]}) hold0[j] <= r2_data;
+        else hold1[j] <= r2_data;
       end
     end
   end
