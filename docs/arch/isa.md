@@ -924,6 +924,13 @@ without polling.
   - stripes aligned to the macro columns (`PDN_VPITCH` 44.96, `PDN_VOFFSET` 6.15)
   - a flow plugin that extends the stripes across the macros
   - local hardening published through `custom_gds`
+- **IR-drop check:** the macro LEF has a Metal4 obstruction band between `VDD!`
+  and `VDDARRAY!`, which every VPWR stripe crosses. The macro GDS has no Metal4
+  under any of the LEF's 201 Metal4 obstructions, but OpenROAD 26.4 (LibreLane
+  3.1.0) reports the crossings as shorts and stops the flow.
+  `librelane_plugin_sram_irdrop.py` runs the check on a scratch copy of the
+  layout without the obstructions that have no GDS metal. The PDK files and the
+  delivered layout do not change, and a disconnected rail still fails.
 - **Simulation:** RTL tests use the PDK behavioral models (Apache-2.0) with
   `-DSIM -DFUNCTIONAL`. The gate-level test also needs them.
 
