@@ -575,6 +575,12 @@ period >= 6 clock cycles at 60 MHz).
 | `0x10+e` | 2 bytes per word | Push into engine `e` TX FIFO |
 | `0x20+e` | read 2 bytes per word | Pop from engine `e` RX FIFO |
 | `0x30+e` | addr, then 8 bytes per row | Write engine `e` IMEM, auto-increment; ignored (host error flag) while `e` runs |
+| `0x40` | addr, then 8 bytes per row | Write the buffer memory, auto-increment |
+| `0x41` | addr, then read 8 bytes per row | Read the buffer memory, auto-increment |
+
+The buffer memory is a third 256 x 64 SRAM macro. Only the host reaches it so
+far. A read fetches the next row ahead, so after the last requested byte MISO
+may show data of a row that was never written.
 
 Registers are 16 bits, sent high byte first. Unlisted addresses read as 0 and
 ignore writes.
@@ -879,7 +885,7 @@ headroom.
 | JTAG, SWD, PS/2, 1-Wire | Implemented except PS/2 (section 12.8). TMS walks and the last-bit TMS come from host words; SWD turnaround is an `oe` change. |
 | CAN, 125–500 kbit/s | 120–480 cycles per bit. Resync on recessive-to-dominant edges, equal-mode run-length (5) for stuffing, CRC15, and arbitration as one branch comparing the sampled bit with `S`. SJW-limited soft sync is approximated by hard sync. |
 | Low-speed USB, 1.5 Mbit/s | 40 cycles per bit. TX: differential output by crossbar inversion, SE0 via two virtual pins in one row, NRZI as branches on `S`, ones-mode run-length (6), CRC5/CRC16. RX: resync on every transition, destuffing with `RUN` and `CTL STUFF`, CRC residue check with `CRCM`. Pad voltage compatibility with USB levels still has to be checked. |
-| 10BASE-T | TX only (Manchester at 6 cycles per half bit). RX is out of scope: with a 2–3 cycle synchronizer there is no margin to tell 0.5-bit from 1-bit edge spacing, plus preamble lock and CRC32, at 60 MHz. |
+| 10BASE-T | TX only (Manchester at 3 cycles per half bit, 6 per bit), and only for data that is already on the chip: the host interface at 5 MHz SCK cannot feed 10 Mbit/s, and the FIFOs hold 8 bytes. RX is out of scope: with a 2–3 cycle synchronizer there is no margin to tell 0.5-bit from 1-bit edge spacing, plus preamble lock and CRC32, at 60 MHz. |
 
 ## 14. Area
 

@@ -295,6 +295,41 @@ async def test_irq(dut):
     assert words_from(mask, 2) == [0x081]
 
 
+@cocotb.test()
+async def test_buffer_memory(dut):
+    """Host writes and reads of the buffer memory while engine 0 transmits:
+    bursts across rows, address wrap, and aborted writes that change nothing."""
+    rng = random.Random(7)
+    b = await make_board(dut, [program("uart_tx.s", BIT_DIV=19)])
+    await b.load_all()
+    await b.start()
+    await b.host_do([0x10, 0, 0x55, 0, 0xA3])
+    ref = {}
+
+    async def write(row, n):
+        data = [rng.randrange(256) for _ in range(8 * n)]
+        await b.host_do([0x40, row] + data)
+        for i in range(n):
+            ref[(row + i) & 0xFF] = data[8 * i:8 * i + 8]
+
+    async def check(row, n):
+        rx = await b.host_do([0x41, row] + [0] * (8 * n))
+        assert rx[2:] == sum((ref[(row + i) & 0xFF] for i in range(n)), []), f"rows {row}+{n}"
+
+    await write(0, 4)
+    await write(254, 3)                         # wraps to row 0
+    await write(0x80, 2)                        # a read prefetches the next row
+    await check(254, 5)
+    await check(0x80, 1)
+    await check(1, 2)
+    await b.host_do([0x40, 0x80] + [0xEE] * 7)  # incomplete row: no write
+    await b.host_do([0x42, 0x80] + [0xEE] * 8)  # unknown command: no write
+    await b.host_do([0x32, 0x80] + [0xEE] * 8)
+    await check(0x80, 1)
+    await write(0x80, 1)
+    await check(0x80, 1)
+
+
 # Every row writes a register or a flag, and every ~170 cycles the engine moves
 # one word through each FIFO, so host writes, flag clears, pushes and pops land
 # on the same cycle as the engine's own update.

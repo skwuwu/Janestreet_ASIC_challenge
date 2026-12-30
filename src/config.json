@@ -125,6 +125,13 @@
             3.78
           ],
           "orientation": "FS"
+        },
+        "u_buf.i_sram": {
+          "location": [
+            812.64,
+            588.08
+          ],
+          "orientation": "N"
         }
       }
     }
@@ -133,15 +140,20 @@
     "u_imem0\\.i_sram VPWR VGND VDD! VSS!",
     "u_imem0\\.i_sram VPWR VGND VDDARRAY! VSS!",
     "u_imem1\\.i_sram VPWR VGND VDD! VSS!",
-    "u_imem1\\.i_sram VPWR VGND VDDARRAY! VSS!"
+    "u_imem1\\.i_sram VPWR VGND VDDARRAY! VSS!",
+    "u_buf\\.i_sram VPWR VGND VDD! VSS!",
+    "u_buf\\.i_sram VPWR VGND VDDARRAY! VSS!"
   ],
-  "//": "Routing obstructions over the macro bodies; the top 2.62 um (pin face after FS) stays open.",
+  "//": "Routing obstructions over the macro bodies; the 2.62 um at the pin face stays open (top edge after FS, bottom edge for the buffer macro in N).",
   "ROUTING_OBSTRUCTIONS": [
     "Metal2 3.36 3.78 787.84 119.94",
     "Metal3 3.36 3.78 787.84 119.94",
     "Metal4 3.36 3.78 787.84 119.94",
     "Metal2 812.64 3.78 1597.12 119.94",
     "Metal3 812.64 3.78 1597.12 119.94",
-    "Metal4 812.64 3.78 1597.12 119.94"
+    "Metal4 812.64 3.78 1597.12 119.94",
+    "Metal2 812.64 590.7 1597.12 706.86",
+    "Metal3 812.64 590.7 1597.12 706.86",
+    "Metal4 812.64 590.7 1597.12 706.86"
   ]
 }

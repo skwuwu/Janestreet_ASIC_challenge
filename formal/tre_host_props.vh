@@ -95,9 +95,10 @@
   wire [55:0] f_rmask = ~(56'hFFFFFFFFFFFFFF << {f_ra[2:0], 3'd0});
   always @* begin
     if (f_past_valid && rst_n && !got_cmd)
-      assert (!got_addr && ph == 3'd0 && !need_peek && !pend_pop && !rd_pend && !rd_pend2);
+      assert (!got_addr && ph == 3'd0 && !need_peek && !pend_pop && !rd_pend && !rd_pend2
+              && !bm_rd && !bm_sel && !bm_ld);
     if (f_past_valid && rst_n && got_cmd) begin
-      if (cmd == 8'h02 || cmd[7:4] == 4'h3) assert (got_addr == (f_far || f_idx >= 12'd2));
+      if (cmd == 8'h02 || cmd[7:4] == 4'h3 || cmd[7:1] == 7'h20) assert (got_addr == (f_far || f_idx >= 12'd2));
       if (cmd == 8'h02 && got_addr) begin
         assert (ph[2:1] == 2'd0 && ph[0] == f_idx[0]);
         assert (addr == f_abyte + f_idx[8:1] - 8'd1);
@@ -109,20 +110,22 @@
       end
       if (cmd[7:4] == 4'h2 && !cmd[1]) assert (ph == (f_idx[0] ? 3'd1 : 3'd2));
       if (cmd == 8'h04) assert (ph == ((f_far || f_idx >= 12'd3) ? 3'd2 : f_idx[2:0] - 3'd1));
-      if (cmd[7:4] == 4'h3 && !cmd[1] && got_addr) begin
+      if (((cmd[7:4] == 4'h3 && !cmd[1]) || cmd[7:1] == 7'h20) && got_addr) begin
         assert (ph == f_ra[2:0]);
         assert (addr == f_abyte + f_ra[10:3]);
-        assert (((row_sr ^ f_prev7) & f_rmask) == 56'd0);
+        if (cmd != 8'h41) assert (((row_sr ^ f_prev7) & f_rmask) == 56'd0);
       end
+      // buffer reads: only in 0x41, once the row address is known
+      if (bm_rd || bm_sel || bm_ld) assert (cmd == 8'h41 && got_addr);
     end
   end
 
   // ---------------------------------------------------------------- strobes
-  wire f_any = ctrl_we | (|reg_we) | (|flag_clr) | (|push) | (|pop) | (|imem_we);
+  wire f_any = ctrl_we | (|reg_we) | (|flag_clr) | (|push) | (|pop) | (|imem_we) | bmem_we;
   always @* begin
     if (f_past_valid && rst_n) begin
       if (f_any) assert (byte_v && got_cmd);
-      assert ($onehot0({ctrl_we, |reg_we, |push, |pop, |imem_we}));
+      assert ($onehot0({ctrl_we, |reg_we, |push, |pop, |imem_we, bmem_we}));
       assert ($onehot0(reg_we) && $onehot0(push) && $onehot0(pop) && $onehot0(imem_we));
       if (ctrl_we) assert (cmd == 8'h04 && f_c == 12'd2);
       if (|reg_we || |flag_clr) assert (cmd == 8'h02 && (f_far || f_c >= 12'd3) && f_c[0]);
@@ -134,6 +137,12 @@
         assert (imem_wdata == f_hist);
         assert (imem_waddr == f_abyte + f_c[10:3] - 8'd1);
       end
+      if (bmem_we) begin
+        assert (cmd == 8'h40 && (f_far || f_c >= 12'd9) && f_c[2:0] == 3'd1);
+        assert (imem_wdata == f_hist);
+        assert (imem_waddr == f_abyte + f_c[10:3] - 8'd1);
+      end
+      assert (!(bmem_we && bmem_re));
       // data carried by the strobes
       if (|push) assert (push_data == {f_b0, f_b1});
       if (|reg_we) assert (reg_wdata == {f_b0, f_b1});
@@ -187,6 +196,7 @@
       cover (|pop);
       cover (ctrl_we);
       cover (reg_we[1]);
+      cover (bm_ld);
     end
   end
   always @(posedge clk) if (f_past_valid && $past(rst_n) && rst_n) cover ($changed(entry[1]));

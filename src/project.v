@@ -51,6 +51,9 @@ module tt_um_skwuwu_protocol_emu (
   wire [13:0] flag_clr;
   wire [7:0]  imem_waddr;
   wire [63:0] imem_wdata;
+  wire        bmem_we, bmem_re;
+  wire [7:0]  bmem_raddr;
+  wire [63:0] bmem_rdata;
   wire [15:0] cfg_entry;
   wire [31:0] cfg_shift, cfg_trap, cfg_resync, cfg_crc, cfg_poly, cfg_res;
   wire [127:0] cfg_lut;
@@ -74,6 +77,7 @@ module tt_um_skwuwu_protocol_emu (
       .reg_we(reg_we), .reg_idx(reg_idx), .reg_wdata(reg_wdata), .flag_clr(flag_clr),
       .push(push), .push_data(push_data), .pop(pop),
       .imem_we(imem_we), .imem_waddr(imem_waddr), .imem_wdata(imem_wdata),
+      .bmem_we(bmem_we), .bmem_re(bmem_re), .bmem_raddr(bmem_raddr), .bmem_rdata(bmem_rdata),
       .cfg_entry(cfg_entry), .cfg_shift(cfg_shift), .cfg_trap(cfg_trap), .cfg_resync(cfg_resync),
       .cfg_lut(cfg_lut), .cfg_vpin(cfg_vpin), .cfg_crc(cfg_crc), .cfg_poly(cfg_poly),
       .cfg_res(cfg_res), .cfg_irq(cfg_irq), .outsel(outsel),
@@ -150,6 +154,25 @@ module tt_um_skwuwu_protocol_emu (
   imem u_imem1 (
       .clk(clk), .wen(g_wr[1].we & ~enabled[1]), .ren(enabled[1]),
       .addr(enabled[1] ? eng_addr[15:8] : g_wr[1].waddr), .din(g_wr[1].wdata), .dout(rows[127:64])
+  );
+
+  // ------------------------------------------------------------ buffer memory
+  // Third macro, reached only by the host for now. Same registered write path
+  // as the IMEMs; a write and a read never meet (one command at a time).
+  reg [63:0] buf_wdata;
+  reg [7:0]  buf_waddr;
+  reg        buf_we;
+  always @(posedge clk) begin
+    if (!rst_i) buf_we <= 1'b0;
+    else buf_we <= bmem_we;
+    if (bmem_we) begin
+      buf_wdata <= imem_wdata;
+      buf_waddr <= imem_waddr;
+    end
+  end
+  imem u_buf (
+      .clk(clk), .wen(buf_we), .ren(bmem_re & ~buf_we),
+      .addr(buf_we ? buf_waddr : bmem_raddr), .din(buf_wdata), .dout(bmem_rdata)
   );
 
   // ------------------------------------------------------------ IRQ
