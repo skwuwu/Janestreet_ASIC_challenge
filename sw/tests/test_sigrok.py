@@ -10,9 +10,9 @@ import subprocess
 
 import pytest
 
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd, test_smbus
 from sw.tests.harness import (Board, CanRefNode, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
-                              lin_checksum, lin_pid, program)
+                              SmbusTargetPeer, lin_checksum, lin_pid, program, smbus_pec)
 
 CLI = os.environ.get("SIGROK_CLI") or shutil.which("sigrok-cli")
 pytestmark = pytest.mark.skipif(not CLI, reason="sigrok-cli not found")
@@ -118,3 +118,40 @@ def test_sd_commands(tmp_path, write):
     assert not [x for x in a if "failed" in x or "Illegal" in x]
     assert [x for x in a if x.startswith("Block data: ")] == [
         f"Block data: {test_sd.as_bytes(test_sd.BLOCK)}"]
+
+
+def i2c_bytes(a):
+    """Transactions as lists of (byte, ack) from the I2C decoder's annotations."""
+    out = []
+    for x in a:
+        if x == "Start":
+            out.append([])
+        elif x in ("ACK", "NACK"):
+            out[-1][-1] = (out[-1][-1], x == "ACK")
+        elif x.startswith(("Address ", "Data ")):
+            out[-1].append(int(x.split(": ")[1], 16))
+    return out
+
+
+def test_smbus_controller(tmp_path):
+    A, r = 0x50, test_smbus.reply(0x8B, [0x34, 0x12])
+    c = test_smbus.Ctrl(SmbusTargetPeer(A, r), khz=100)
+    c.do(test_smbus.write([0x21, 0xCD, 0xAB]) + test_smbus.read(0x8B, 2), results=2)
+    c.b.run(500)
+    a = decode(tmp_path, c.b, ["uio0", "uio1"], "i2c:sda=0:scl=1:address_format=unshifted", "i2c")
+    assert a.count("Stop") == 2 and "Start repeat" in a, a
+    got = i2c_bytes(["Start" if x == "Start repeat" else x for x in a])
+    w = [A << 1, 0x21, 0xCD, 0xAB]
+    assert [[b for b, _ in t] for t in got] == [w + [smbus_pec(w)], [A << 1, 0x8B], [A << 1 | 1, *r]]
+    assert [k for t in got for _, k in t] == [True] * 10 + [False]
+
+
+def test_smbus_target(tmp_path):
+    ME, pec = test_smbus.ME, test_smbus.pec
+    ops = test_smbus.seq("S", ME, 0x21, 1, 2, pec(ME, 0x21, 1, 2) ^ 4, "P",
+                         "S", ME, 0x8B, "S", ME | 1, ("read", 0), ("read", 0), ("read", 1), "P")
+    b, _, _ = test_smbus.target(ops, [test_smbus.last([0x34, 0x12])])
+    a = decode(tmp_path, b, ["uio0", "uio1"], "i2c:sda=0:scl=1:address_format=unshifted", "i2c")
+    got = i2c_bytes(["Start" if x == "Start repeat" else x for x in a])
+    assert [k for _, k in got[0]] == [True] * 4 + [False]
+    assert [x for x, _ in got[2]] == [ME | 1, 0x34, 0x12, pec(ME, 0x8B, ME | 1, 0x34, 0x12)]

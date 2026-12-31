@@ -505,6 +505,94 @@ class I2cControllerPeer(GenPeer):
                 yield op[1]
 
 
+# ---------------------------------------------------------------- SMBus
+
+
+def smbus_pec(data):
+    """CRC-8 as polynomial division: message * x^8 mod x^8 + x^2 + x + 1."""
+    v = int.from_bytes(bytes(data), "big") << 8
+    while v.bit_length() > 8:
+        v ^= 0x107 << (v.bit_length() - 9)
+    return v
+
+
+class SmbusTargetPeer(I2cTargetPeer):
+    """I2C target that can misbehave: NACK byte `nack_at`, or hold SCL low for `hang`
+    cycles after byte `hang_at` (bytes counted from 0 = first address byte)."""
+
+    def __init__(self, addr, read_data=(), nack_at=None, hang_at=None, hang=0, **kw):
+        super().__init__(addr, read_data, **kw)
+        self.nack_at, self.hang_at, self.hang = nack_at, hang_at, hang
+        self.count = 0
+
+    def tick(self):
+        before = self.state
+        super().tick()
+        if self.state == "ack" and before != "ack":
+            if self.count == self.nack_at:
+                self._sda(1)
+                self.state = "idle"
+            if self.count == self.hang_at:
+                self.board.drive[self.scl] = 0
+                self.hold = self.hang
+            self.count += 1
+
+
+class WiredAnd:
+    """Several peers on the same open-drain pins: each keeps its own drive."""
+
+    class View:
+        def __init__(self, board):
+            self.board, self.drive = board, {}
+
+        def __getattr__(self, name):
+            return getattr(self.board, name)
+
+    def __init__(self, *peers):
+        self.peers = peers
+        self.views = None
+        self.board = None
+
+    def tick(self):
+        if self.views is None:
+            self.views = [WiredAnd.View(self.board) for _ in self.peers]
+            for p, v in zip(self.peers, self.views):
+                p.board = v
+        for p in self.peers:
+            p.tick()
+        for pin in {k for v in self.views for k in v.drive}:
+            self.board.drive[pin] = 0 if any(v.drive.get(pin) == 0 for v in self.views) else None
+
+
+class SmbusHost:
+    """Host software for programs/smbus_tgt.s. commands: {command: descriptor byte};
+    reads: list of replies, each a list of host words, one per read address."""
+
+    def __init__(self, commands, reads=(), delay=0, mute=False):
+        self.commands, self.reads = commands, [list(r) for r in reads]
+        self.delay, self.mute = delay, mute
+        self.words, self.out, self.first, self.wait = [], [], False, 0
+        self.board = None
+
+    def tick(self):
+        w = self.board.sys.pop(0)
+        if w is not None:
+            self.words.append(w)
+            self.wait = self.delay
+            if w >> 8 == 1:
+                self.first = not w & 1
+                self.out = list(self.reads.pop(0)) if w & 1 and self.reads else []
+            elif w >> 8 == 2 and self.first:
+                self.first = False
+                self.out = [self.commands[w & 0xFF]]
+            elif w < 0x100:
+                self.out = []
+        elif self.wait:
+            self.wait -= 1
+        elif self.out and not self.mute and self.board.sys.push(0, self.out[0]):
+            self.out.pop(0)
+
+
 # ---------------------------------------------------------------- 1-Wire
 
 US = 60  # clock cycles per microsecond at 60 MHz

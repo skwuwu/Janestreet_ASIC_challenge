@@ -1006,6 +1006,8 @@ framing, and the host owns everything that is not time-critical.
 | DMX512-A transmitter (`dmx512_tx.s`) | 14 | break, mark after break, slots | slot data (`uart_rx.s` receives) |
 | Modbus RTU link (`modbus_rtu.s`) | 79 | 8E1 with parity check, CRC16, 3.5-character silence, RS-485 driver enable | function codes, 1.5-character rule, retries |
 | SD card host, SPI mode (`sd_spi.s`) | 139 | commands with CRC7, responses, 512-byte blocks with CRC16, tokens, busy, timeouts | card setup, addresses, file system |
+| SMBus controller (`smbus_ctrl.s`) | 122 | whole transactions with PEC and block length, SCL-low timeout, bus recovery, arbitration, bus-free wait | command tables, retries |
+| SMBus target (`smbus_tgt.s`) | 112 | address match, PEC check with NACK, length check, clock stretching, timeout | what each command means, answers within the timeout |
 | SWD host (`swd_host.s`) | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data and parity bits | parity, DP/AP transactions, retries on WAIT |
 | JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
 | CAN node with fault confinement (`can_safe.s`) | 255 | the five error checks, error and overload frames, TEC/REC, error passive, bus-off recovery, automatic retransmission, extended frames (receive) | frame contents; sending extended frames is not supported |
@@ -1022,6 +1024,10 @@ Limits that follow from this split, on purpose:
 - **USB** handshakes must answer within the bus turnaround time (about 7.5 bit
   times). That is too short for a round trip through the host interface, so the
   USB program sends, receives and sniffs packets but is not a USB function.
+- **SMBus** measures one clock-low period (26 ms), not the cumulative stretch limits
+  (tLOW:SEXT, tLOW:MEXT). The controller stays inside them if the host pushes whole
+  transactions; the target if the host answers quickly. The target has one address:
+  no ARP, no general call, no alert response. SMBALERT# is a plain input of the host.
 - **JTAG** has no adaptive clocking (RTCK).
 - **PS/2** is receive only: no host-to-device commands (keyboard LEDs, mouse enable).
 

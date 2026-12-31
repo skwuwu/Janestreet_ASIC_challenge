@@ -16,8 +16,9 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
                               usb_host_words, usb_pid, usb_token, ws2812_decode,
                               LinBus, LinNode, MdioPhyPeer, SdCardPeer, lin_checksum, lin_pid,
+                              SmbusHost, SmbusTargetPeer, WiredAnd, smbus_pec,
                               CanRefNode, can_safe_events, can_safe_words, modbus_crc, modbus_wave, uart_8e1)
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_read, test_sd
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_read, test_sd, test_smbus
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
@@ -143,6 +144,100 @@ async def test_i2c_target(dut):
     await b.run(until=lambda: len(agent.drains[0]) == 3, limit=50_000)
     assert peer.results == [("ack", 1), ("ack", 1), ("ack", 0), ("ack", 0), ("ack", 0), ("data", 0x77)]
     assert agent.drains[0] == [0x42 << 1, 0x3C, (0x42 << 1) | 1]
+
+
+@cocotb.test(skip=GL)
+async def test_smbus_controller(dut):
+    """Block write and read with PEC, a wrong PEC, a NACK, and a target that holds the clock."""
+    sm, A, limit = test_smbus, test_smbus.A, 20480
+    b = await make_board(dut, [program("smbus_ctrl.s", TIMEOUT=limit, **sm.TIMING[400])],
+                         open_drain=("uio0", "uio1"), rise=3)
+    await b.load_all()
+    good = sm.reply(0x99, [2, 0x5A, 0xC3])
+    t = b.add(SmbusTargetPeer(A, good + good[:-1] + [good[-1] ^ 1]))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    rd, wr = sm.read(0x99, 0, block=True), sm.write([0x22, 1, 0xEE])
+    other = sm.write([1], addr=0x21)
+    agent.feed(0, wr + rd + rd + other)
+    data = sm.got([2, 0x5A, 0xC3])
+    want = [sm.OK] + data + [sm.OK] + data + [sm.BADPEC, rd[-1], sm.NACK, other[0]]
+    await b.run(until=lambda: len(agent.drains[0]) >= len(want), limit=200_000)
+    assert agent.drains[0] == want
+    assert t.written[:4] == [0x22, 1, 0xEE, smbus_pec([A << 1, 0x22, 1, 0xEE])]
+    t.count, t.hang_at, t.hang = 0, 1, 2 * limit
+    agent.feed(0, wr)
+    await b.run(until=lambda: len(agent.drains[0]) >= len(want) + 2, limit=100_000)
+    assert agent.drains[0][-2:] == [sm.STUCK, wr[1]]
+
+
+@cocotb.test(skip=GL)
+async def test_smbus_arbitration(dut):
+    sm, A = test_smbus, test_smbus.A
+    b = await make_board(dut, [program("smbus_ctrl.s", **sm.TIMING[400])], open_drain=("uio0", "uio1"), rise=3)
+    await b.load_all()
+    t = SmbusTargetPeer(A)
+    r = sm.Rival([("start",), ("write", A << 1), ("write", 0x0F), ("stop",)], tlow=90, thigh=70)
+    b.add(WiredAnd(t, r))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    mine = sm.write([0x10])
+    agent.feed(0, mine + mine)
+    await b.run(until=lambda: len(agent.drains[0]) >= 3, limit=100_000)
+    assert agent.drains[0] == [sm.LOST, mine[1], sm.OK]
+    assert r.results == [0, 0] and t.written == [0x0F, 0x10, smbus_pec([A << 1, 0x10])]
+
+
+class SmbusAgentHost(SmbusHost):
+    """SmbusHost whose words travel through the SPI host interface."""
+
+    class Port:
+        def __init__(self, agent):
+            self.agent, self.seen, self.sys = agent, 0, self
+
+        def pop(self, e):
+            got = self.agent.drains[e]
+            self.seen += self.seen < len(got)
+            return got[self.seen - 1] if self.seen > self.last else None
+
+        def push(self, e, word):
+            self.agent.feed(e, [word])
+            return True
+
+    def attach(self, agent):
+        self.port = SmbusAgentHost.Port(agent)
+        return self
+
+    def tick(self):
+        self.port.last = self.port.seen
+        self.board = self.port
+        super().tick()
+
+
+@cocotb.test(skip=GL)
+async def test_smbus_target(dut):
+    """Write with a good and a bad PEC, read with PEC, then the clock stops mid-byte."""
+    sm, ME, pec = test_smbus, test_smbus.ME, test_smbus.pec
+    b = await make_board(dut, [program("smbus_tgt.s", TIMEOUT=20480)], open_drain=("uio0", "uio1"), rise=3)
+    await b.load_all()
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    b.add(SmbusAgentHost(sm.COMMANDS, [sm.last([0x34, 0x12])]).attach(agent))
+    good = pec(ME, 0x21, 0xCD, 0xAB)
+    p = b.add(I2cControllerPeer(sm.seq(
+        "S", ME, 0x21, 0xCD, 0xAB, good, "P", "S", ME, 0x21, 0xCD, 0xAB, good ^ 0x10, "P",
+        "S", ME, 0x8B, "S", ME | 1, ("read", 0), ("read", 0), ("read", 1), "P",
+        "S", ME, ("bits", [0, 0, 1])), tlow=150, thigh=100))
+    n = 5 + 5 + 4 + 2
+    await b.run(until=lambda: p.done and len(agent.drains[0]) >= n, limit=300_000)
+    addr = 0x100 | ME
+    assert agent.drains[0] == [addr, 0x221, 0x2CD, 0x2AB, 0, addr, 0x221, 0x2CD, 0x2AB, 1,
+                               addr, 0x28B, addr | 1, 0, addr, 8]
+    assert [v for _, v in p.results] == [0] * 5 + [0, 0, 0, 0, 1] + [0] * 3 + [
+        0x34, 0x12, pec(ME, 0x8B, ME | 1, 0x34, 0x12)] + [0]
 
 
 @cocotb.test(skip=GL)
