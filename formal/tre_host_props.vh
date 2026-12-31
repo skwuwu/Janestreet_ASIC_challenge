@@ -176,7 +176,8 @@
         assert ($stable(entry[f_g]));  assert ($stable(shiftc[f_g])); assert ($stable(trapc[f_g]));
         assert ($stable(resyncc[f_g])); assert ($stable(crcc[f_g]));  assert ($stable(polyc[f_g]));
         assert ($stable(resc[f_g]));   assert ($stable(irqc[f_g]));
-        assert ($stable(bufc[f_g]));
+        assert ($stable(bufc[f_g]));  assert ($stable(crcw1[f_g]));
+        assert ($stable(polyc1[f_g])); assert ($stable(resc1[f_g]));
       end
     end
     for (f_g = 0; f_g < 8; f_g = f_g + 1) begin : f_cfg_lut

@@ -16,6 +16,7 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
                               usb_host_words, usb_pid, usb_token, ws2812_decode)
 from sw.tests.test_swd import CONNECT, decode_read, request
+from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
 from sw.tests.test_jtag import RESET_TO_IDLE, dr_scan, ir_scan
 from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, fill_buffer, random_case
@@ -357,6 +358,21 @@ async def test_buffer_memory(dut):
     await check(0x80, 1)
     await write(0x80, 1)
     await check(0x80, 1)
+
+
+@cocotb.test()
+async def test_crc_banks(dut):
+    """One program checks a USB token (CRC5) and a data packet (CRC16)."""
+    for poly1 in CRC5_POLYS:
+        prog, tx = crc_banks(poly1)
+        b = await make_board(dut, [prog])
+        await b.load_all()
+        await b.start(mask=1)
+        for w in tx:
+            await b.host_do([0x10, w >> 8, w & 0xFF])
+            await b.run(100)
+        got = words_from(await b.host_do([0x20] + [0] * 6), 1)
+        assert got == CRC_BANKS_RX
 
 
 # Engine 0 moves every TX word to the RX side while `go` is high. A word with

@@ -20,6 +20,9 @@ module tre_engine (
     input  wire [15:0] cfg_crc,
     input  wire [15:0] cfg_poly,
     input  wire [15:0] cfg_res,
+    input  wire [4:0]  cfg_crcw1,     // CRC bank 1: width, polynomial, residue
+    input  wire [15:0] cfg_poly1,
+    input  wire [15:0] cfg_res1,
 
     input  wire [23:0] pads,
     input  wire [3:0]  sig,
@@ -89,20 +92,34 @@ module tre_engine (
   // only while the engine is stopped, so the one-cycle lag is invisible, and
   // the execute paths start at these flops instead of at subtractors, mask
   // decoders and the high-fanout configuration registers.
-  reg [4:0]  out_bits_q, in_bits_q, ob_m1, ib_m1, cw_m1;
-  reg [15:0] m_out, m_in, m_crc, ins_in, poly_m, res_m;
+  reg [4:0]  out_bits_q, in_bits_q, ob_m1, ib_m1;
+  reg [15:0] m_out, m_in, ins_in;
+  // CRC parameters of both banks; `bank` selects the one in use.
+  reg        bank;
+  reg [4:0]  cw_m1_b [0:1];
+  reg [15:0] m_crc_b [0:1];
+  reg [15:0] poly_b  [0:1];
+  reg [15:0] res_b   [0:1];
+  wire [4:0]  cw_m1  = cw_m1_b[bank];
+  wire [15:0] m_crc  = m_crc_b[bank];
+  wire [15:0] poly_m = poly_b[bank];
+  wire [15:0] res_m  = res_b[bank];
   always @(posedge clk) begin
     out_bits_q <= out_bits;
     in_bits_q  <= in_bits;
     ob_m1  <= out_bits - 5'd1;
     ib_m1  <= in_bits - 5'd1;
-    cw_m1  <= crc_w - 5'd1;
+    cw_m1_b[0] <= crc_w - 5'd1;
+    cw_m1_b[1] <= cfg_crcw1 - 5'd1;
     m_out  <= mask16(out_bits);
     m_in   <= mask16(in_bits);
-    m_crc  <= mask16(crc_w);
+    m_crc_b[0] <= mask16(crc_w);
+    m_crc_b[1] <= mask16(cfg_crcw1);
     ins_in <= 16'h0001 << (in_bits - 5'd1);
-    poly_m <= cfg_poly & mask16(crc_w);
-    res_m  <= cfg_res & mask16(crc_w);
+    poly_b[0] <= cfg_poly & mask16(crc_w);
+    poly_b[1] <= cfg_poly1 & mask16(cfg_crcw1);
+    res_b[0]  <= cfg_res & mask16(crc_w);
+    res_b[1]  <= cfg_res1 & mask16(cfg_crcw1);
   end
 
   // ------------------------------------------------------------ state
@@ -213,7 +230,7 @@ module tre_engine (
              OP_CLR = 4'd11, OP_ACC = 4'd12, OP_FLAG = 4'd13, OP_SIG = 4'd14, OP_CTL = 4'd15;
 
   // ------------------------------------------------------------ next state
-  reg        n_fetching, n_trun, n_accon, n_rlb, n_z, n_trap, n_txu, n_rxo;
+  reg        n_fetching, n_trun, n_bank, n_accon, n_rlb, n_z, n_trap, n_txu, n_rxo;
   reg [7:0]  n_pc, n_out, n_oe;
   reg [15:0] n_tc, n_osr, n_isr, n_crc;
   reg [1:0]  n_psel;
@@ -243,7 +260,7 @@ module tre_engine (
 
   always @* begin
     n_pc = pc; n_fetching = fetching; n_tc = tc; n_psel = psel; n_trun = t_run;
-    n_osr = osr; n_oc = oc; n_isr = isr; n_ic = ic; n_crc = crc; n_accon = acc_on;
+    n_osr = osr; n_oc = oc; n_isr = isr; n_ic = ic; n_crc = crc; n_accon = acc_on; n_bank = bank;
     n_rl = rl; n_rlb = rlb; n_z = z; n_out = out; n_oe = oe; n_flags = flags;
     n_trap = trap_armed; n_r = regs; n_txu = txu; n_rxo = rxo;
     executed = 1'b0; tx_pop = 1'b0; rx_push = 1'b0; rx_data = 16'h0000;
@@ -399,7 +416,7 @@ module tre_engine (
               3'd3: n_accon = 1'b1;
               3'd4: n_accon = 1'b0;
               3'd5: n_crc = (n_crc << 1) & m_crc;
-              default: ;
+              default: n_bank = f_a[0];
             endcase
           end
           OP_FLAG: n_flags[f_b[1:0]] = f_a[0];
@@ -472,6 +489,7 @@ module tre_engine (
       ic <= 5'd0;
       crc <= 16'd0;
       acc_on <= 1'b0;
+      bank <= 1'b0;
       rl <= 4'd0;
       rlb <= 1'b0;
       z <= 1'b0;
@@ -499,6 +517,7 @@ module tre_engine (
       ic <= n_ic;
       crc <= n_crc;
       acc_on <= n_accon;
+      bank <= n_bank;
       rl <= n_rl;
       rlb <= n_rlb;
       z <= n_z;

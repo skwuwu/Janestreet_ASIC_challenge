@@ -39,7 +39,7 @@ the current verification relies on:
 - **Edge reaction latency.** Target protocols (SPI target, I2C target) respond
   a fixed number of cycles after an input edge, and that number sets their
   maximum clock.
-- **The verification assets.** The golden model, the 162 peer tests, RTL
+- **The verification assets.** The golden model, the 165 peer tests, RTL
   lockstep, the fuzzer and all 11 programs are written against the current
   cycle semantics.
 
@@ -210,7 +210,7 @@ USB and CAN FD. It has five parts. Each is assessed against the current design.
 **Conclusion.**
 
 - **Not for this submission.** The redesign replaces the ISA, the assembler,
-  the golden model, all programs, the 162 peer tests, the lockstep and
+  the golden model, all programs, the 165 peer tests, the lockstep and
   fuzz benches and the formal properties. That cannot be done and verified to
   the current level before the deadline.
 - **Two parts are worth keeping for a later version.** The dual-port macro

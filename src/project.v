@@ -53,7 +53,8 @@ module tt_um_skwuwu_protocol_emu (
   wire [63:0] imem_wdata;
   wire        bmem_we, bmem_re;
   wire [7:0]  bmem_raddr;
-  wire [63:0] bmem_rdata;
+  wire [1:0]  bmem_rword;
+  wire [15:0] bmem_rdata;
   wire [15:0] cfg_entry;
   wire [31:0] cfg_shift, cfg_trap, cfg_resync, cfg_crc, cfg_poly, cfg_res;
   wire [127:0] cfg_lut;
@@ -72,6 +73,8 @@ module tt_um_skwuwu_protocol_emu (
 
   // engine FIFO ports, behind the FIFO extension (tre_buf)
   wire [3:0]  cfg_buf;
+  wire [9:0]  cfg_crcw1;
+  wire [31:0] cfg_poly1, cfg_res1;
   wire [1:0]  rx_avail, irq_rx, irq_tx, e_push, e_drop, e_pop, seek;
   wire [31:0] buf_levels, e_push_data, e_rx_head;
   wire [15:0] seek_addr;
@@ -83,10 +86,12 @@ module tt_um_skwuwu_protocol_emu (
       .reg_we(reg_we), .reg_idx(reg_idx), .reg_wdata(reg_wdata), .flag_clr(flag_clr),
       .push(push), .push_data(push_data), .pop(pop),
       .imem_we(imem_we), .imem_waddr(imem_waddr), .imem_wdata(imem_wdata),
-      .bmem_we(bmem_we), .bmem_re(bmem_re), .bmem_raddr(bmem_raddr), .bmem_rdata(bmem_rdata),
+      .bmem_we(bmem_we), .bmem_re(bmem_re), .bmem_raddr(bmem_raddr),
+      .bmem_rword(bmem_rword), .bmem_rdata(bmem_rdata),
       .cfg_entry(cfg_entry), .cfg_shift(cfg_shift), .cfg_trap(cfg_trap), .cfg_resync(cfg_resync),
       .cfg_lut(cfg_lut), .cfg_vpin(cfg_vpin), .cfg_crc(cfg_crc), .cfg_poly(cfg_poly),
-      .cfg_res(cfg_res), .cfg_irq(cfg_irq), .cfg_buf(cfg_buf), .outsel(outsel),
+      .cfg_res(cfg_res), .cfg_irq(cfg_irq), .cfg_buf(cfg_buf),
+      .cfg_crcw1(cfg_crcw1), .cfg_poly1(cfg_poly1), .cfg_res1(cfg_res1), .outsel(outsel),
       .enabled(enabled), .pc(pc), .fifo_counts(fifo_counts), .flags(flags), .regs(regs),
       .rx_head(rx_head), .rx_avail(rx_avail), .buf_levels(buf_levels), .irq(irq_q)
   );
@@ -104,6 +109,7 @@ module tt_um_skwuwu_protocol_emu (
       .cfg_entry(cfg_entry[7:0]), .cfg_shift(cfg_shift[15:0]), .cfg_trap(cfg_trap[15:0]),
       .cfg_resync(cfg_resync[15:0]), .cfg_lut(cfg_lut[63:0]), .cfg_vpin(cfg_vpin[71:0]),
       .cfg_crc(cfg_crc[15:0]), .cfg_poly(cfg_poly[15:0]), .cfg_res(cfg_res[15:0]),
+      .cfg_crcw1(cfg_crcw1[4:0]), .cfg_poly1(cfg_poly1[15:0]), .cfg_res1(cfg_res1[15:0]),
       .pads(sync1), .sig(sig), .sig_set(sig_set[3:0]), .sig_clr(sig_clr[3:0]),
       .h_reg_we(reg_we[0]), .h_reg_idx(reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(flag_clr[6:0]),
       .h_push(e_push[0]), .h_push_data(e_push_data[15:0]), .h_drop(e_drop[0]), .h_pop(e_pop[0]),
@@ -119,6 +125,7 @@ module tt_um_skwuwu_protocol_emu (
       .cfg_entry(cfg_entry[15:8]), .cfg_shift(cfg_shift[31:16]), .cfg_trap(cfg_trap[31:16]),
       .cfg_resync(cfg_resync[31:16]), .cfg_lut(cfg_lut[127:64]), .cfg_vpin(cfg_vpin[143:72]),
       .cfg_crc(cfg_crc[31:16]), .cfg_poly(cfg_poly[31:16]), .cfg_res(cfg_res[31:16]),
+      .cfg_crcw1(cfg_crcw1[9:5]), .cfg_poly1(cfg_poly1[31:16]), .cfg_res1(cfg_res1[31:16]),
       .pads(sync1), .sig(sig), .sig_set(sig_set[7:4]), .sig_clr(sig_clr[7:4]),
       .h_reg_we(reg_we[1]), .h_reg_idx(reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(flag_clr[13:7]),
       .h_push(e_push[1]), .h_push_data(e_push_data[31:16]), .h_drop(e_drop[1]), .h_pop(e_pop[1]),
@@ -168,13 +175,13 @@ module tt_um_skwuwu_protocol_emu (
   // Third macro, shared by the host (rows) and the FIFO extensions (words).
   wire        m_wen, m_ren;
   wire [7:0]  m_addr;
-  wire [63:0] m_din;
+  wire [63:0] m_din, m_dout;
   wire [3:0]  m_bm;
   tre_buf u_bufctl (
       .clk(clk), .rst_n(rst_i), .restart({2{ctrl_we}} & ctrl_restart),
       .cfg_tx({cfg_buf[2], cfg_buf[0]}), .cfg_rx({cfg_buf[3], cfg_buf[1]}),
       .bmem_we(bmem_we), .bmem_re(bmem_re), .bmem_raddr(bmem_raddr),
-      .bmem_waddr(imem_waddr), .bmem_wdata(imem_wdata),
+      .bmem_rword(bmem_rword), .bmem_rdata(bmem_rdata), .bmem_waddr(imem_waddr), .bmem_wdata(imem_wdata),
       .h_push(push), .h_push_data(push_data), .h_pop(pop),
       .h_rx_head(rx_head), .h_rx_avail(rx_avail), .levels(buf_levels),
       .irq_rx(irq_rx), .irq_tx(irq_tx),
@@ -184,11 +191,11 @@ module tt_um_skwuwu_protocol_emu (
       .e_rx_count({fifo_counts[11:9], fifo_counts[5:3]}),
       .seek(seek), .seek_addr(seek_addr),
       .m_wen(m_wen), .m_ren(m_ren), .m_addr(m_addr), .m_din(m_din), .m_bm(m_bm),
-      .m_dout(bmem_rdata)
+      .m_dout(m_dout)
   );
   imem u_buf (
       .clk(clk), .wen(m_wen), .ren(m_ren),
-      .addr(m_addr), .din(m_din), .bm(m_bm), .dout(bmem_rdata)
+      .addr(m_addr), .din(m_din), .bm(m_bm), .dout(m_dout)
   );
 
   // ------------------------------------------------------------ IRQ

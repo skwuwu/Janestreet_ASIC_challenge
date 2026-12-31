@@ -102,8 +102,9 @@ CAPTURE_REG = 5
  OP_AND, OP_DEC, OP_MATCH, OP_CLR, OP_ACC, OP_FLAG, OP_SIG, OP_CTL) = range(16)
 IMM_OPS = {OP_MOV, OP_XOR, OP_AND, OP_MATCH}
 
-ACC_CLR, ACC_SET, ACC_INV, ACC_ON, ACC_OFF, ACC_SHIFT = range(6)
-ACC_NAMES = {"clr": ACC_CLR, "set": ACC_SET, "inv": ACC_INV, "on": ACC_ON, "off": ACC_OFF, "shift": ACC_SHIFT}
+ACC_CLR, ACC_SET, ACC_INV, ACC_ON, ACC_OFF, ACC_SHIFT, ACC_BANK0, ACC_BANK1 = range(8)
+ACC_NAMES = {"clr": ACC_CLR, "set": ACC_SET, "inv": ACC_INV, "on": ACC_ON, "off": ACC_OFF, "shift": ACC_SHIFT,
+             "bank0": ACC_BANK0, "bank1": ACC_BANK1}
 CTL_TRAP_OFF, CTL_TRAP_ON, CTL_STUFF, CTL_SEEK = range(4)
 
 # Register operand indices
@@ -151,8 +152,8 @@ def validate(word):
         raise EncodingError("IMM8 must be zero when IS=0")
     if f["is"] and f["dp_op"] not in IMM_OPS and not (f["dp_op"] == OP_CTL and f["dp_a"] == CTL_SEEK):
         raise EncodingError("IS is allowed only with MOV, XOR, AND, MATCH, SEEK")
-    if f["dp_op"] == OP_ACC and (f["dp_a"] > ACC_SHIFT or f["dp_b"]):
-        raise EncodingError("ACC: sub-op 6-7 reserved and b must be 0")
+    if f["dp_op"] == OP_ACC and f["dp_b"]:
+        raise EncodingError("ACC: b must be 0")
     if f["dp_op"] == OP_CTL and f["dp_a"] > CTL_SEEK:
         raise EncodingError("CTL: sub-ops 4-7 reserved")
     for key in ("w_pred", "br_pred"):

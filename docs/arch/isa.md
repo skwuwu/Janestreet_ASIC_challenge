@@ -340,7 +340,8 @@ operand `b` is the zero-extended `IMM8`. This is allowed only for `MOV`, `XOR`,
 
 `ACC a` sub-ops: 0 `CRC <- 0`; 1 `CRC <-` all ones (common CRC preset); 2 invert
 all `w` bits; 3 accumulate on; 4 accumulate off; 5 `CRC <- CRC << 1` without
-feedback (emits the next CRC bit on `A`); 6–7 reserved.
+feedback (emits the next CRC bit on `A`); 6 and 7 (`ACC bank0`, `ACC bank1`)
+select the CRC bank.
 
 `CTL STUFF` records an inserted or removed stuff bit in the run-length counter
 (section 8).
@@ -378,6 +379,13 @@ and issues `ACC 5` once per bit. To check a received CRC, firmware shifts the
 CRC field in with accumulate on, then tests `CRCM`. Examples: USB CRC5
 `w=5, P=0x05, Q=0x0C`; USB CRC16 `w=16, P=0x8005, Q=0x800D`; CAN CRC15
 `w=15, P=0x4599`. CRC32 (Ethernet) is left to the host.
+
+**CRC banks.** Width, polynomial and residue exist twice. `ACC bank0` and
+`ACC bank1` choose the set that every CRC operation, `A`, `ACC` and `CRCM` use
+from the next cycle on; restart selects bank 0. There is still one CRC register,
+which the switch does not change, so firmware presets it afterwards. The source
+(in, out or both) is common. One program can thus check USB tokens (CRC5) and
+data packets (CRC16).
 
 **Run-length.** Configured with source (input or output bit stream), mode
 (consecutive ones, or consecutive equal bits) and length `RL_LEN` (1–8). For each
@@ -656,8 +664,10 @@ ignore writes.
 | `E+0x14` | CRC residue | |
 | `E+0x15`–`0x1A` | `R0`–`R5` | Read returns the live register |
 | `E+0x1B` | IRQ mask | `[6:0]` flags as in `E+0x02`, `[7]` RX FIFO not empty, `[8]` TX FIFO not full |
-| `E+0x1C` | FIFO extension | `[0]` TX, `[1]` RX |
+| `E+0x1C` | FIFO extension, CRC bank 1 width | `[0]` TX ring, `[1]` RX ring, `[12:8]` CRC bank 1 width (1–16) |
 | `E+0x1D` | Ring levels (read only) | `[7:0]` TX, `[15:8]` RX; the 4-word FIFOs are not included |
+| `E+0x1E` | CRC bank 1 polynomial | |
+| `E+0x1F` | CRC bank 1 residue | |
 
 `E = 0x20 + 0x20*e`. Configuration registers are meant to change only while the
 engine is stopped; `R0`–`R5` may be written at any time.

@@ -25,12 +25,13 @@ module tre_host (
     output reg  [7:0]  imem_waddr,
     output reg  [63:0] imem_wdata,
 
-    // Buffer memory: writes share imem_waddr/imem_wdata; bmem_re reads the row
-    // at bmem_raddr, and bmem_rdata is valid in the next cycle.
+    // Buffer memory: writes share imem_waddr/imem_wdata; bmem_re reads word
+    // bmem_rword of the row at bmem_raddr, valid on bmem_rdata in the next cycle.
     output reg         bmem_we,
     output wire        bmem_re,
     output wire [7:0]  bmem_raddr,
-    input  wire [63:0] bmem_rdata,
+    output wire [1:0]  bmem_rword,
+    input  wire [15:0] bmem_rdata,
 
     output wire [15:0] cfg_entry,
     output wire [31:0] cfg_shift,
@@ -42,6 +43,9 @@ module tre_host (
     output wire [31:0] cfg_poly,
     output wire [31:0] cfg_res,
     output wire [17:0] cfg_irq,
+    output wire [9:0]  cfg_crcw1,     // CRC bank 1: width, polynomial, residue
+    output wire [31:0] cfg_poly1,
+    output wire [31:0] cfg_res1,
     output wire [3:0]  cfg_buf,       // per engine {rx, tx} FIFO extension
     output wire [119:0] outsel,
 
@@ -70,6 +74,9 @@ module tre_host (
   reg [15:0] resc    [0:1];
   reg [8:0]  irqc    [0:1];
   reg [1:0]  bufc    [0:1];
+  reg [4:0]  crcw1   [0:1];
+  reg [15:0] polyc1  [0:1];
+  reg [15:0] resc1   [0:1];
   reg [7:0]  osel    [0:14];
   reg        imem_err;
 
@@ -85,6 +92,9 @@ module tre_host (
       assign cfg_res[16*g +: 16]   = resc[g];
       assign cfg_irq[9*g +: 9]     = irqc[g];
       assign cfg_buf[2*g +: 2]     = bufc[g];
+      assign cfg_crcw1[5*g +: 5]   = crcw1[g];
+      assign cfg_poly1[16*g +: 16] = polyc1[g];
+      assign cfg_res1[16*g +: 16]  = resc1[g];
     end
     for (g = 0; g < 8; g = g + 1) begin : g_lut
       assign cfg_lut[16*g +: 16] = lutc[g];
@@ -112,8 +122,8 @@ module tre_host (
   // so neither the MOSI synchronizer nor the decode feeds the read mux.
   reg       byte_v, rd_pend;
   reg [7:0] bq;
-  // Buffer memory read (0x41): bm_rd issues the SRAM read, bm_sel picks byte ph
-  // of the row into bm_q, bm_ld loads it into the MISO shift register.
+  // Buffer memory read (0x41): bm_rd issues the SRAM read, bm_sel picks the byte
+  // of the word into bm_q, bm_ld loads it into the MISO shift register.
   reg       bm_rd, bm_sel, bm_ld;
   reg [7:0] bm_q;
 
@@ -128,6 +138,7 @@ module tre_host (
   assign miso = !csn && tx_sr[7];
   assign bmem_re = bm_rd;
   assign bmem_raddr = addr;
+  assign bmem_rword = ph[2:1];
 
   wire       w_eng = (addr[7:5] == 3'd1 || addr[7:5] == 3'd2);
   wire       w_e   = addr[6];
@@ -172,8 +183,10 @@ module tre_host (
           5'h14: v = resc[g];
           5'h15, 5'h16, 5'h17, 5'h18, 5'h19, 5'h1A: v = regs[96*g + 16*w_ri[2:0] +: 16];
           5'h1B: v = {7'd0, irqc[g]};
-          5'h1C: v = {14'd0, bufc[g]};
+          5'h1C: v = {3'd0, crcw1[g], 6'd0, bufc[g]};
           5'h1D: v = buf_levels[16*g +: 16];
+          5'h1E: v = polyc1[g];
+          5'h1F: v = resc1[g];
           default: v = 16'h0000;
         endcase
       end
@@ -220,7 +233,7 @@ module tre_host (
       for (i = 0; i < 2; i = i + 1) begin
         entry[i] <= 8'd0; shiftc[i] <= 16'd0; trapc[i] <= 16'd0; resyncc[i] <= 7'd0;
         crcc[i] <= 13'd0; polyc[i] <= 16'd0; resc[i] <= 16'd0; irqc[i] <= 9'd0;
-        bufc[i] <= 2'd0;
+        bufc[i] <= 2'd0; crcw1[i] <= 5'd0; polyc1[i] <= 16'd0; resc1[i] <= 16'd0;
       end
       for (i = 0; i < 8; i = i + 1) lutc[i] <= 16'd0;
       for (i = 0; i < 16; i = i + 1) vpinc[i] <= 9'd0;
@@ -253,7 +266,7 @@ module tre_host (
         bm_rd  <= 1'b0;
         bm_sel <= bm_rd;
         bm_ld  <= bm_sel;
-        if (bm_sel) bm_q <= bmem_rdata[8*(3'd7 - ph) +: 8];
+        if (bm_sel) bm_q <= ph[0] ? bmem_rdata[7:0] : bmem_rdata[15:8];
         if (fall && bitcnt != 3'd0) tx_sr <= {tx_sr[6:0], 1'b0};
         if (bm_ld) tx_sr <= bm_q;
         if (need_peek) begin
@@ -304,7 +317,9 @@ module tre_host (
                         5'h13: polyc[w_e] <= {data_hi, bq};
                         5'h14: resc[w_e] <= {data_hi, bq};
                         5'h1B: irqc[w_e] <= {data_hi[0], bq};
-                        5'h1C: bufc[w_e] <= bq[1:0];
+                        5'h1C: begin bufc[w_e] <= bq[1:0]; crcw1[w_e] <= data_hi[4:0]; end
+                        5'h1E: polyc1[w_e] <= {data_hi, bq};
+                        5'h1F: resc1[w_e] <= {data_hi, bq};
                         default: ;
                       endcase
                     end

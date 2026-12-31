@@ -75,7 +75,7 @@ def test_field_bit_positions():
     ("WAIT C9", "unknown condition"),
     (".pin S 0 uo0", "reserved"),
     ("FLAG set 4", "index must be 0-3"),
-    ("ACC 6", "reserved"),
+    ("ACC 8", "out of range"),
     (".lut C0 C1 TICK 0b1000", "not allowed here"),
     ("x: SHO\nx: SHO", "duplicate label"),
 ])

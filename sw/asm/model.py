@@ -40,6 +40,7 @@ class Engine:
         self.ic = 0
         self.crc = 0
         self.acc_on = False
+        self.bank = 0
         self.rl = 0
         self.rlb = 0
         self.z = 0
@@ -65,8 +66,15 @@ class Engine:
         c = self.cfg
         return self.isr & 1 if c.in_msb else (self.isr >> (c.in_bits - 1)) & 1
 
+    def crc_params(self):
+        """Width, polynomial and residue of the selected CRC bank."""
+        c = self.cfg
+        if self.bank:
+            return c.crc1_width, c.crc1_poly, c.crc1_residue
+        return c.crc_width, c.crc_poly, c.crc_residue
+
     def a_bit(self):
-        return (self.crc >> (self.cfg.crc_width - 1)) & 1
+        return (self.crc >> (self.crc_params()[0] - 1)) & 1
 
     def levels(self, sync2):
         lv = [0] * isa.NUM_VPINS
@@ -110,7 +118,8 @@ class Engine:
         table = base + lv + rise + fall + edge
         for pa, pb, lut in c.lut:
             table.append((lut >> ((table[pa] << 1) | table[pb])) & 1)
-        table.append(int((self.crc & _mask(c.crc_width)) == (c.crc_residue & _mask(c.crc_width))))
+        w, _, residue = self.crc_params()
+        table.append(int((self.crc & _mask(w)) == (residue & _mask(w))))
         table.append(int(self.rl >= c.rl_len))
         return table, tick
 
@@ -119,11 +128,11 @@ class Engine:
         c = self.cfg
         if not self.acc_on or (c.crc_src != "both" and c.crc_src != stream):
             return
-        w = c.crc_width
+        w, poly, _ = self.crc_params()
         fb = x ^ ((self.crc >> (w - 1)) & 1)
         self.crc = (self.crc << 1) & _mask(w)
         if fb:
-            self.crc ^= c.crc_poly & _mask(w)
+            self.crc ^= poly & _mask(w)
 
     def _rl_feed(self, x, stream):
         c = self.cfg
@@ -296,7 +305,7 @@ class Engine:
             else:
                 self._write_reg(a, 0, reset_count=True)
         elif op == isa.OP_ACC:
-            w = _mask(c.crc_width)
+            w = _mask(self.crc_params()[0])
             if a == isa.ACC_CLR:
                 self.crc = 0
             elif a == isa.ACC_SET:
@@ -309,6 +318,8 @@ class Engine:
                 self.acc_on = False
             elif a == isa.ACC_SHIFT:
                 self.crc = (self.crc << 1) & w
+            else:
+                self.bank = a - isa.ACC_BANK0
         elif op == isa.OP_FLAG:
             self.flags[b] = a
         elif op == isa.OP_SIG:

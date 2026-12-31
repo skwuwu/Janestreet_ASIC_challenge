@@ -68,6 +68,15 @@
     end
   end
 
+  // a host read returns the word it asked for
+  reg f_hr;
+  reg [1:0] f_hw;
+  always @(posedge clk) begin
+    f_hr <= rst_n && bmem_re;
+    f_hw <= bmem_rword;
+  end
+  always @* if (f_past_valid && rst_n && f_hr && f_rd && f_hw == f_a[1:0]) assert (bmem_rdata == f_rv);
+
   // ---------------------------------------------------------------- reads in flight
   // f_p1/f_p2: the ring position of the read in r1/r2.
   reg [7:0] f_p1, f_p2;

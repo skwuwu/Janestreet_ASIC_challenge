@@ -68,7 +68,7 @@ def random_row(rng, n_rows, pc, live=()):
             f["w_inv"] = 0  # a never-true wait only stalls the engine
         op = f["dp_op"]
         if op == isa.OP_ACC:
-            f["dp_a"], f["dp_b"] = rng.randint(0, isa.ACC_SHIFT), 0
+            f["dp_a"], f["dp_b"] = rng.randint(0, isa.ACC_BANK1), 0
         elif op == isa.OP_CTL:          # mostly arm the trap: it gets stalled engines moving
             f["dp_a"] = isa.CTL_TRAP_ON if rng.random() < 0.6 else rng.randint(0, isa.CTL_SEEK)
         elif op in (isa.OP_FLAG, isa.OP_SIG):
@@ -111,6 +111,8 @@ def random_config(rng, n_rows):
     c.crc_width = rng.randint(1, 16)
     c.crc_poly = rng.randint(0, 0xFFFF)
     c.crc_residue = rng.randint(0, 0xFFFF)
+    c.crc1_width = rng.randint(1, 16)
+    c.crc1_poly, c.crc1_residue = rng.randint(0, 0xFFFF), rng.randint(0, 0xFFFF)
     c.crc_src = rng.choice(["in", "out", "both"])
     c.rl_src, c.rl_mode = rng.choice(["in", "out"]), rng.choice(["ones", "equal"])
     c.rl_len = rng.randint(1, 3) if rng.random() < 0.6 else rng.randint(1, 8)

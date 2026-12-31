@@ -1,4 +1,4 @@
-"""FIFO extension and SEEK (docs/arch/isa.md section 8.2) on the golden model."""
+"""FIFO extension, SEEK (docs/arch/isa.md section 8.2) and CRC banks on the golden model."""
 
 import pytest
 
@@ -129,3 +129,112 @@ def test_seek_encoding():
         assemble(".buffer both\nPULL")
     with pytest.raises(isa.EncodingError):
         isa.validate(isa.OP_CTL << 21 | 1 << 18 | 1 << 57)      # immediate on TRAP on
+
+
+# Shifts three words out LSB first: the first with bank 1 (CRC5), the other two
+# with bank 0 (CRC16), and pushes the CRC register after each part. The last
+# word pushed says whether both parts met their residue.
+CRC_BANKS = """
+.shift out=lsb obits=16 in=msb ibits=16
+.crc width=16 poly=0x8005 residue=0x800D src=out
+.set P1 0x05
+.set Q1 0x0C
+.crc bank=1 width=5 poly=P1 residue=Q1
+        ACC bank1
+        ACC set
+        ACC on
+        WAIT !TXE, PULL
+tok:    SHO -> tok if !OSRL
+        -> bad if !CRCM
+        ACC bank0
+        ACC set
+        MOV R1, #2
+word:   WAIT !TXE, PULL
+dat:    SHO -> dat if !OSRL
+        DEC R1
+        -> word if !Z
+        -> bad if !CRCM
+        MOV ISR, #1
+        PUSH
+        ACC bank1
+        ACC set                         ; 5 ones: A is 1 for five shifts, then 0
+        ACC off
+        MOV ISR, #0
+        MOV R2, #0
+cnt:    -> done if !ACC
+        ACC shift
+        XOR R2, #1 -> cnt
+done:   MOV ISR, R2
+        PUSH
+bad:    WAIT FALSE
+"""
+
+
+def _crc_wire(bits, width, poly):
+    """USB style: preset to ones, inverted, sent high bit first."""
+    crc = (1 << width) - 1
+    for x in bits:
+        fb = x ^ crc >> (width - 1)
+        crc = crc << 1 & (1 << width) - 1
+        crc ^= poly if fb else 0
+    return [1 - (crc >> i & 1) for i in range(width - 1, -1, -1)]
+
+
+def _words(bits):
+    return [sum(b << i for i, b in enumerate(bits[k:k + 16])) for k in range(0, len(bits), 16)]
+
+
+_TOKEN = [int(c) for c in "10100110010"]
+_DATA = [int(c) for c in "1100101000111101"]
+
+
+def _residue(width, poly):
+    """CRC register after a message and its inverted CRC. It does not depend on the
+    message, so take the one whose CRC is 0: its inverted CRC is all ones."""
+    crc = 0
+    for _ in range(width):
+        fb = 1 ^ crc >> (width - 1)
+        crc = (crc << 1 & (1 << width) - 1) ^ (poly if fb else 0)
+    return crc
+
+
+# The USB polynomials agree in their low five bits, so USB numbers alone would
+# not notice bank 1 using the polynomial of bank 0; 0x09 (CRC-5/EPC) does.
+CRC5_POLYS = (0x05, 0x09)
+
+
+def crc_banks(poly1):
+    """The program and its TX words for one CRC5 polynomial."""
+    tx = _words(_TOKEN + _crc_wire(_TOKEN, 5, poly1)) + _words(_DATA + _crc_wire(_DATA, 16, 0x8005))
+    return assemble(CRC_BANKS, {"P1": poly1, "Q1": _residue(5, poly1)}), tx
+
+
+CRC_BANKS_RX = [1, 1, 0]                # both residues met; five ones; FIFO empty
+
+
+@pytest.mark.parametrize("poly1", CRC5_POLYS)
+def test_crc_banks(poly1):
+    prog, tx = crc_banks(poly1)
+    b = Board([prog])
+    b.sys.start()
+    push(b, tx)
+    b.run(200)
+    assert [b.sys.pop(0), b.sys.pop(0), b.sys.pop(0)] == [1, 1, None]
+    for word in range(3):                       # one flipped bit in either part is caught
+        bad = list(tx)
+        bad[word] ^= 0x10
+        b = Board([prog])
+        b.sys.start()
+        for w in bad:
+            b.sys.push(0, w)
+            b.run(100)
+        assert b.sys.pop(0) is None
+
+
+def test_crc_bank_directive():
+    assert _residue(5, 0x05) == 0x0C and _residue(16, 0x8005) == 0x800D
+    c = assemble(CRC_BANKS).config
+    assert (c.crc_width, c.crc_poly, c.crc_residue) == (16, 0x8005, 0x800D)
+    assert (c.crc1_width, c.crc1_poly, c.crc1_residue) == (5, 5, 0x0C)
+    with pytest.raises(AsmError):
+        assemble(".crc bank=1 src=in\nPULL")

@@ -23,6 +23,8 @@ module tre_buf (
     input  wire        bmem_we,
     input  wire        bmem_re,
     input  wire [7:0]  bmem_raddr,
+    input  wire [1:0]  bmem_rword,
+    output wire [15:0] bmem_rdata,    // that word, in the cycle after bmem_re
     input  wire [7:0]  bmem_waddr,
     input  wire [63:0] bmem_wdata,
 
@@ -165,6 +167,9 @@ module tre_buf (
 
   // Datapath registers, no reset. sl_* loads only on a host strobe, next to the
   // macro, so the SPI side never drives the 64 data pins directly.
+  // One word select for the streams and the host: each memory output drives a
+  // single mux input, since the macro can only drive 0.064 pF.
+  assign bmem_rdata = m_dout[{~r1_w, 4'd0} +: 16];
   integer j;
   always @(posedge clk) begin
     if (bmem_we) begin
@@ -178,10 +183,10 @@ module tre_buf (
     end
     r1_tx <= !s_rx;
     r1_e  <= s_e;
-    r1_w  <= s_ptr[1:0];
+    r1_w  <= bmem_re ? bmem_rword : s_ptr[1:0];
     r2_tx <= r1_tx;
     r2_e  <= r1_e;
-    if (r1_v) r2_data <= m_dout[{~r1_w, 4'd0} +: 16];
+    if (r1_v) r2_data <= bmem_rdata;
     for (j = 0; j < 2; j = j + 1) begin
       if (rx_out[j]) hold0[j] <= hold1[j];
       if (rx_in[j]) begin

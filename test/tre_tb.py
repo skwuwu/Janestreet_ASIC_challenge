@@ -25,7 +25,7 @@ def ebase(e):
 
 
 def config_words(cfg):
-    """Register image of an assembled EngineConfig, from offset 0x03 up to the buffer switches."""
+    """Register image of an assembled EngineConfig, from offset 0x03 up to 0x1F (0x1D is read only)."""
     words = [
         cfg.out_bits | cfg.out_msb << 5 | cfg.fill << 6 | cfg.autopull << 7
         | cfg.in_bits << 8 | cfg.in_msb << 13 | cfg.autopush << 14,
@@ -40,7 +40,8 @@ def config_words(cfg):
                  | (cfg.rl_mode == "equal") << 8 | cfg.rl_len << 9)
     words += [cfg.crc_poly & 0xFFFF, cfg.crc_residue & 0xFFFF]
     words += [r & 0xFFFF for r in cfg.regs]
-    words += [cfg.irq_mask, cfg.buf_tx | cfg.buf_rx << 1]
+    words += [cfg.irq_mask, cfg.buf_tx | cfg.buf_rx << 1 | cfg.crc1_width << 8, 0,
+              cfg.crc1_poly & 0xFFFF, cfg.crc1_residue & 0xFFFF]
     return words
 
 

@@ -16,7 +16,9 @@ Directives (engine configuration, one per line):
     .shift [out=msb|lsb] [obits=N] [fill=0|1] [autopull] [in=msb|lsb] [ibits=N] [autopush]
     .trap COND -> LABEL      trap predicate (non-inverted) and vector
     .lut Cn PA PB TABLE      condition slot: Cn = TABLE[{PA, PB}]
-    .crc [width=N] [poly=X] [residue=X] [src=in|out|both]
+    .crc [width=N] [poly=X] [residue=X] [src=in|out|both] [bank=0|1]
+                             bank 1 is a second width, polynomial and residue (ACC bank0/bank1
+                             select one); src belongs to both
     .rl [src=in|out] [mode=ones|equal] [len=N]
     .resync COND             timer resync predicate
     .irq [EVENT ...] [pin=PHYS] [inv]
@@ -69,6 +71,9 @@ class EngineConfig:
     crc_poly: int = 1
     crc_residue: int = 0
     crc_src: str = "both"
+    crc1_width: int = 1                          # bank 1
+    crc1_poly: int = 1
+    crc1_residue: int = 0
     rl_src: str = "in"
     rl_mode: str = "ones"
     rl_len: int = 8
@@ -261,18 +266,17 @@ class _Assembler:
             cfg.lut[int(args[0][1])] = (pa, pb, table)
         elif d == ".crc":
             o = self.kv(args, line)
+            bank = _eval(o.pop("bank", "0"), self.consts, line)
+            if bank not in (0, 1) or bank and "src" in o:
+                raise AsmError(".crc: bank 0 or 1, src only in bank 0", line)
             for k, v in o.items():
-                if k == "width":
-                    cfg.crc_width = _eval(v, self.consts, line)
-                elif k == "poly":
-                    cfg.crc_poly = _eval(v, self.consts, line)
-                elif k == "residue":
-                    cfg.crc_residue = _eval(v, self.consts, line)
+                if k in ("width", "poly", "residue"):
+                    setattr(cfg, f"crc{bank or ''}_{k}", _eval(v, self.consts, line))
                 elif k == "src":
                     cfg.crc_src = v
                 else:
                     raise AsmError(f".crc: unknown key {k}", line)
-            if not 1 <= cfg.crc_width <= 16 or cfg.crc_src not in ("in", "out", "both"):
+            if not (1 <= cfg.crc_width <= 16 and 1 <= cfg.crc1_width <= 16) or cfg.crc_src not in ("in", "out", "both"):
                 raise AsmError(".crc: width 1-16, src in|out|both", line)
         elif d == ".rl":
             o = self.kv(args, line)

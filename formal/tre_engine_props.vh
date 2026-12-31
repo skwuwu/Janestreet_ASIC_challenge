@@ -162,7 +162,7 @@
     if (f_past_valid && (!$past(rst_n) || $past(restart))) begin
       assert (pc == $past(cfg_entry) && fetching);
       assert (out == 8'd0 && oe == 8'd0);
-      assert (!t_run && tc == 16'd0 && !trap_armed && !acc_on);
+      assert (!t_run && tc == 16'd0 && !trap_armed && !acc_on && !bank);
       assert (flags == 4'd0 && !txu && !rxo && !hfull);
       assert (tx_n == 3'd0 && rx_n == 3'd0);
     end
@@ -193,6 +193,9 @@
         assert (pc == $past(trap_vec) && !trap_armed);
       else
         assert (pc == $past(pc));
+      // the CRC bank changes only on an ACC bank row, to the bank it names
+      if (bank != $past(bank))
+        assert ($past(executed && f_op == OP_ACC && f_a[2:1] == 2'b11) && bank == $past(f_a[0]));
       // pins change only on an executed row, at most two bits (two pin slots)
       if (!$past(executed)) assert (out == $past(out) && oe == $past(oe));
       assert (sp_pop16({out ^ $past(out), oe ^ $past(oe)}) <= 5'd2);
