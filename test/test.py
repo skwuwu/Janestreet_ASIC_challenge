@@ -14,7 +14,10 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               OneWireDevicePeer, Ps2DevicePeer, can_host_words, ps2_word,
                               SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
-                              usb_host_words, usb_pid, usb_token, ws2812_decode)
+                              usb_host_words, usb_pid, usb_token, ws2812_decode,
+                              LinBus, LinNode, MdioPhyPeer, SdCardPeer, lin_checksum, lin_pid,
+                              modbus_crc, modbus_wave, uart_8e1)
+from sw.tests import test_lin, test_mdio, test_modbus, test_sd
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
@@ -200,6 +203,107 @@ async def test_ps2_rx(dut):
     await b.run(until=lambda: len(agent.drains[0]) >= 2, limit=50_000)
     assert agent.drains[0] == [ps2_word(0x1C), ps2_word(0x5A)]
 
+
+
+@cocotb.test(skip=GL)
+async def test_mdio_ctrl(dut):
+    b = await make_board(dut, [program("mdio_ctrl.s")])
+    b.pulls = {"uio0": 1}
+    await b.load_all()
+    phy = b.add(MdioPhyPeer(5, {2: 0x2000}))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, [test_mdio.hdr(2, 5, 2), test_mdio.hdr(1, 5, 4), 0x01E1, test_mdio.hdr(2, 5, 4)])
+    agent.drain(0)
+    await b.run(until=lambda: len(agent.drains[0]) == 2, limit=200_000)
+    assert agent.drains[0] == [0x2000, 0x01E1] and phy.writes == [(4, 0x01E1)] and phy.errors == []
+
+
+@cocotb.test(skip=GL)
+async def test_lin_ctrl(dut):
+    pid = lin_pid(0x12)
+    resp = [0x55, 0x00, lin_checksum([0x55, 0x00], pid)]
+    b = await make_board(dut, [program("lin_ctrl.s", BIT=200, TOUT=4000)])
+    await b.load_all()
+    node = LinNode(200, {pid: resp})
+    b.add(LinBus([node], delay=30))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, [test_lin.BRK | test_lin.RCV | pid])
+    agent.drain(0)
+    await b.run(until=lambda: len(agent.drains[0]) == 4, limit=200_000)
+    assert agent.drains[0] == [0x100 | d for d in resp] + [0xFFFF]
+
+
+@cocotb.test(skip=GL)
+async def test_lin_resp(dut):
+    pid = lin_pid(0x21)
+    data = [0xA5, 0x00, lin_checksum([0xA5, 0x00], pid)]
+    b = await make_board(dut, [program("lin_resp.s", BIT=200, TOUT=4000)])
+    await b.load_all()
+    node = LinNode(210, script=test_lin.header(pid), start=1 << 60)
+    b.add(LinBus([node]))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, test_lin.table({0x10: [1, 2], 0x21: data}))
+    agent.drain(0)
+    await b.run(until=lambda: not agent.pending, limit=200_000)
+    await b.run(1000)
+    node.start = 0
+    await b.run(210 * 85)
+    assert node.frames == [[(0x55, True), (pid, True)] + [(d, True) for d in data]]
+    assert agent.drains[0] == [0xFF00 | pid]
+
+
+@cocotb.test(skip=GL)
+async def test_dmx512(dut):
+    slots = [0x00, 0xFF, 0x01]
+    b = await make_board(dut, [program("dmx512_tx.s")])
+    await b.load_all()
+    await b.start()
+    b.record("uo0")
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, [0x100 | slots[0]] + slots[1:])
+    await b.run(5760 + 780 + 2645 * 4)
+    assert [f[0] for f in uart_decode(b.traces["uo0"], 240) if f[1]] == slots
+
+
+@cocotb.test(skip=GL)
+async def test_modbus_rtu(dut):
+    req, bit = test_modbus.REQ, 100
+    b = await make_board(dut, [program("modbus_rtu.s", BIT=bit)])
+    await b.load_all()
+    bad = modbus_wave(req, bad_parity=2)
+    line = b.add(test_modbus.Line([modbus_wave(req), bad], bit))
+    await b.start()
+    b.record("uo0")
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    await b.run(until=lambda: line.done, limit=200_000)
+    agent.feed(0, [0x01, 0xFE | test_modbus.LAST])
+    await b.run(bit * 11 * 10)
+    good = [test_modbus.word(d) for d in req + modbus_crc(req)]
+    flip = list(good)
+    flip[2] ^= 1 << 8
+    assert agent.drains[0] == good + [0xFFFF] + flip + [0xFFFE]
+    assert [f[:3] for f in uart_8e1(b.traces["uo0"], bit)] == [
+        (d, True, True) for d in [0x01, 0xFE] + modbus_crc([0x01, 0xFE])]
+
+
+@cocotb.test(skip=GL)
+async def test_sd_spi(dut):
+    c, block = test_sd.cmd, test_sd.BLOCK
+    b = await make_board(dut, [program("sd_spi.s", HALF=4)])
+    await b.load_all()
+    card = b.add(SdCardPeer(init=1))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, [0] + c(0) + c(8, 0x1AA, test_sd.LONG) + c(55) + c(41, 1 << 30)
+               + c(24, 7, test_sd.WR) + block + c(17, 7, test_sd.RD))
+    agent.drain(0)
+    want = [1, 1, 0, 0x1AA, 1, 0, 0, 5, 0] + block + [1]
+    await b.run(until=lambda: len(agent.drains[0]) == len(want), limit=1_000_000)
+    assert agent.drains[0] == want and card.mem[7] == test_sd.as_bytes(block)
 
 
 @cocotb.test(skip=GL)

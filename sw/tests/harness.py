@@ -1303,3 +1303,314 @@ class Ps2DevicePeer(GenPeer):
                 self.set(self.clk, 1)
             self.set(self.dat, 1)
             yield self.gap - 2 * self.half
+
+
+# ---------------------------------------------------------------- MDIO
+
+
+class MdioPhyPeer:
+    """IEEE 802.3 Clause 22 PHY: 32 registers, output `delay` cycles after MDC rises."""
+
+    def __init__(self, addr=1, regs=None, delay=18, mdc="uo0", mdio="uio0"):
+        self.addr, self.regs, self.delay = addr, dict(regs or {}), delay
+        self.mdc, self.mdio = mdc, mdio
+        self.prev, self.ones, self.n, self.sh = 0, 0, None, 0
+        self.pend = []
+        self.writes, self.errors, self.rises, self.changed = [], [], [], 0
+        self.last = None
+
+    def tick(self):
+        b = self.board
+        while self.pend and self.pend[0][0] <= b.t:
+            b.drive[self.mdio] = self.pend.pop(0)[1]
+        c, d = b.level[self.mdc], b.level[self.mdio]
+        if d != self.last:
+            self.changed, self.last = b.t, d
+        if c and not self.prev:
+            self.rise(d)
+        self.prev = c
+
+    def out(self, v):
+        self.pend.append((self.board.t + self.delay, v))
+
+    def rise(self, d):
+        t = self.board.t
+        self.rises.append(t)
+        if self.n is None:
+            if d:
+                self.ones += 1
+            else:
+                if self.ones < 32:
+                    self.errors.append(f"t={t}: preamble of {self.ones}")
+                self.ones, self.n, self.sh = 0, 1, 0
+            return
+        if self.n < 14 or self.n >= 14 and not self.read:
+            if t - self.changed < 1:                # 10 ns setup is less than a cycle
+                self.errors.append(f"t={t}: MDIO setup")
+        self.sh, self.n = self.sh << 1 | d, self.n + 1
+        if self.n == 14:
+            self.op, self.pa, self.ra = self.sh >> 10 & 3, self.sh >> 5 & 31, self.sh & 31
+            if self.sh >> 12 != 1 or self.op not in (1, 2):
+                self.errors.append(f"t={t}: bad header {self.sh:#x}")
+            self.read = self.op == 2
+            self.mine = self.pa == self.addr
+        if self.read and self.mine if self.n >= 14 else False:
+            if self.n == 15:
+                self.out(0)
+            elif 16 <= self.n < 32:
+                self.out(self.regs.get(self.ra, 0xFFFF) >> (31 - self.n) & 1)
+            elif self.n == 32:
+                self.out(None)
+        if self.n == 32:
+            if not self.read:
+                if self.sh >> 16 & 3 != 2:
+                    self.errors.append(f"t={t}: bad turnaround")
+                if self.mine:
+                    self.regs[self.ra] = self.sh & 0xFFFF
+                    self.writes.append((self.ra, self.sh & 0xFFFF))
+            self.n = None
+
+
+# ---------------------------------------------------------------- LIN
+
+
+def lin_pid(ident):
+    b = [ident >> i & 1 for i in range(6)]
+    return ident | (b[0] ^ b[1] ^ b[2] ^ b[4]) << 6 | (1 ^ b[1] ^ b[3] ^ b[4] ^ b[5]) << 7
+
+
+def lin_checksum(data, pid=None):
+    """Enhanced checksum (LIN 2.x) with a PID, classic without."""
+    s = pid or 0
+    for d in data:
+        s += d
+        if s > 255:
+            s -= 255
+    return ~s & 0xFF
+
+
+class LinBus:
+    """Wired-AND LIN bus: chip TXD (uo0) and peers in, chip RXD (ui0) out, after `delay`."""
+
+    def __init__(self, peers=(), delay=0, txd="uo0", rxd="ui0"):
+        self.peers, self.txd, self.rxd = list(peers), txd, rxd
+        self.fifo = [1] * delay
+        self.level, self.trace, self.short = 1, [], None
+
+    def tick(self):
+        v = self.board.level[self.txd]
+        for p in self.peers:
+            v &= p.step(self.level, self.board.t)
+        if self.short is not None:
+            v = self.short
+        self.level = v
+        self.trace.append(v)
+        self.fifo.append(v)
+        self.board.drive[self.rxd] = self.fifo.pop(0)
+
+
+class LinNode:
+    """Bus-side LIN node: sends scripted (level, bits) lists, and as a responder
+    answers PIDs in `replies` after measuring break, sync and PID itself."""
+
+    def __init__(self, bit, replies=None, script=(), start=0):
+        self.bit, self.replies = bit, dict(replies or {})
+        self.wave, self.low, self.frames = [], 0, []
+        self.st, self.t0, self.prev = "idle", 0, 1
+        for level, bits in script:
+            self.wave.append((level, bits))
+        self.start, self.pos, self.done = start, 0.0, not script
+
+    def send(self, data, gap=1):
+        for d in data:
+            self.wave += [(1, gap), (0, 1)] + [(d >> i & 1, 1) for i in range(8)] + [(1, 1)]
+        self.done = False
+
+    def step(self, level, t):
+        self.listen(level, t)
+        if t < self.start or not self.wave:
+            self.done = not self.wave
+            return 1
+        lv, bits = self.wave[0]
+        self.pos += 1
+        if self.pos >= bits * self.bit:
+            self.pos -= bits * self.bit
+            self.wave.pop(0)
+        return lv
+
+    def listen(self, level, t):
+        fall, rise = self.prev and not level, level and not self.prev
+        self.prev = level
+        if fall:
+            self.fell = t
+        if rise and t - getattr(self, "fell", t) >= 12.5 * self.bit:
+            self.st, self.bytes, self.brk = "gap", [], (t - self.fell) / self.bit
+            return
+        if self.st == "gap" and fall:
+            self.st, self.t0, self.sh, self.n = "byte", t, 0, 0
+        elif self.st == "byte" and t - self.t0 >= (self.n + 0.5) * self.bit:
+            self.sh |= level << self.n
+            self.n += 1
+            if self.n == 10:
+                self.bytes.append((self.sh >> 1 & 0xFF, self.sh & 1 == 0 and self.sh >> 9 == 1))
+                self.st = "gap"
+                if len(self.bytes) == 1:
+                    self.frames.append(self.bytes)
+                if len(self.bytes) == 2 and self.bytes[1][0] in self.replies:
+                    self.send(self.replies[self.bytes[1][0]])
+
+
+# ---------------------------------------------------------------- Modbus RTU
+
+
+def modbus_crc(data):
+    crc = 0xFFFF
+    for d in data:
+        crc ^= d
+        for _ in range(8):
+            crc = crc >> 1 ^ (0xA001 if crc & 1 else 0)
+    return [crc & 0xFF, crc >> 8]
+
+
+def even_parity(d):
+    return bin(d).count("1") & 1
+
+
+def modbus_wave(data, bad_parity=None, crc=True):
+    """(level, bits) of a frame in 8E1."""
+    w = []
+    for i, d in enumerate(list(data) + (modbus_crc(data) if crc else [])):
+        w += [(0, 1)] + [(d >> k & 1, 1) for k in range(8)] + [(even_parity(d) ^ (i == bad_parity), 1), (1, 1)]
+    return w
+
+
+def uart_8e1(trace, bit):
+    """[(byte, parity ok, stop ok, start)] of a per-cycle trace."""
+    out, t = [], 1
+    while t < len(trace):
+        if trace[t - 1] and not trace[t]:
+            at = [t + int((k + 0.5) * bit) for k in range(11)]
+            if at[-1] >= len(trace):
+                break
+            v = [trace[a] for a in at]
+            d = sum(b << i for i, b in enumerate(v[1:9]))
+            out.append((d, v[9] == even_parity(d), v[10] == 1, t))
+            t = at[-1]
+        t += 1
+    return out
+
+
+# ---------------------------------------------------------------- SD card, SPI mode
+
+
+def crc7(data):
+    c = 0
+    for d in data:
+        for i in range(7, -1, -1):
+            fb = (c >> 6 ^ d >> i) & 1
+            c = (c << 1 & 0x7F) ^ (0x09 if fb else 0)
+    return c
+
+
+def crc16_ccitt(data):
+    c = 0
+    for d in data:
+        c ^= d << 8
+        for _ in range(8):
+            c = (c << 1 ^ (0x1021 if c & 0x8000 else 0)) & 0xFFFF
+    return c
+
+
+class SdCardPeer:
+    """SDHC card in SPI mode: CMD0, 8, 17, 24, 55, 58, ACMD41, CRC always checked."""
+
+    def __init__(self, ncr=1, nac=3, busy=2, init=2, sck="uo0", mosi="uo1", cs="uo2", miso="ui0"):
+        self.pins = (sck, mosi, cs, miso)
+        self.ncr, self.nac, self.busy, self.left = ncr, nac, busy, init
+        self.mem, self.idle, self.app, self.log = {}, True, False, []
+        self.out, self.inp, self.psck, self.clocks = [], [], 0, 0
+        self.powered, self.bad_read, self.mute = False, False, False
+        self.wr, self.reset()
+
+    wr = None
+
+    def reset(self):
+        self.sh, self.n, self.inp, self.out, self.wr = 0, 0, [], [], None
+
+    def tick(self):
+        sck, mosi, cs, miso = self.pins
+        lv = self.board.level
+        rise, fall = lv[sck] and not self.psck, not lv[sck] and self.psck
+        self.psck = lv[sck]
+        if lv[cs]:
+            self.reset()
+            self.board.drive[miso] = 1
+            if rise:
+                self.clocks += 1
+                self.powered |= self.clocks >= 74
+            return
+        if rise:
+            self.sh, self.n = (self.sh << 1 | lv[mosi]) & 0xFF, self.n + 1
+            if self.n == 8:
+                self.n = 0
+                self.byte(self.sh)
+        if fall:
+            if self.n == 0:
+                self.cur = self.out.pop(0) if self.out else 0xFF
+            self.board.drive[miso] = self.cur >> (7 - self.n) & 1
+
+    cur = 0xFF
+
+    def byte(self, b):
+        if self.wr is not None:
+            if self.wr["data"] is None:
+                if b == 0xFE:
+                    self.wr["data"] = []
+                return
+            self.wr["data"].append(b)
+            if len(self.wr["data"]) == 514:
+                d = self.wr["data"]
+                ok = crc16_ccitt(d[:512]) == d[512] << 8 | d[513]
+                if ok:
+                    self.mem[self.wr["addr"]] = d[:512]
+                self.out = [0xE5 if ok else 0xEB] + [0x00] * self.busy
+                self.wr = None
+            return
+        if not self.inp and b & 0xC0 != 0x40:
+            return
+        self.inp.append(b)
+        if len(self.inp) == 6:
+            c, self.inp = self.inp, []
+            self.command(c)
+
+    def command(self, c):
+        idx, arg = c[0] & 0x3F, int.from_bytes(bytes(c[1:5]), "big")
+        ok = c[5] == crc7(c[:5]) << 1 | 1
+        acmd, self.app = self.app, False
+        self.log.append((idx, arg, ok))
+        if not self.powered or self.mute:
+            return
+        r, more = int(self.idle), []
+        if not ok:
+            r |= 8
+        elif idx == 0:
+            self.idle, r = True, 1
+        elif idx == 8:
+            more = [0, 0, 1, arg & 0xFF]
+        elif idx == 55:
+            self.app = True
+        elif idx == 41 and acmd:
+            self.left -= 1
+            self.idle = self.left > 0
+            r = int(self.idle)
+        elif idx == 58:
+            more = [0xC0, 0xFF, 0x80, 0x00]
+        elif idx == 17 and not self.idle:
+            d = self.mem.get(arg, [0xFF] * 512)
+            crc = crc16_ccitt(d) ^ self.bad_read
+            more = [0xFF] * self.nac + [0xFE] + d + [crc >> 8, crc & 0xFF]
+        elif idx == 24 and not self.idle:
+            self.wr = {"addr": arg, "data": None}
+        else:
+            r |= 4
+        self.out = [0xFF] * self.ncr + [r] + more

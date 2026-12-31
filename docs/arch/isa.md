@@ -409,8 +409,8 @@ and the host clears them with write-1-to-clear.
 
 **IRQ.** Each engine has a source mask (host register `E+0x1B`) over its seven
 flags, "RX FIFO not empty" and "TX FIFO not full". The chip `IRQ` is the OR over
-engines of the masked sources, registered: it follows a condition one cycle
-later. With the FIFO extension on, "RX FIFO not empty" means a word is ready for
+engines of the masked sources, registered: it follows a condition two
+cycles later. With the FIFO extension on, "RX FIFO not empty" means a word is ready for
 the host, and "TX FIFO not full" means the TX ring is less than half full. The output crossbar can route it to any output pin, optionally inverted
 for an active-low line. The level sources let a host sleep until data arrives or
 room appears instead of polling; firmware can raise an interrupt with
@@ -930,6 +930,12 @@ framing, and the host owns everything that is not time-critical.
 | 1-Wire controller (`onewire_ctrl.s`) | 20 | reset and presence detect, write and read slots | ROM commands, CRC8 |
 | WS2812B LED chain (`ws2812_tx.s`) | 7 | bit waveform in thirds of a bit, gapless bytes | pixel data, latch gap between LED frames |
 | PS/2 receiver (`ps2_rx.s`) | 4 | clock filtering, 11-bit frames, dropping partial frames on a timeout | parity check, scan codes |
+| MDIO controller (`mdio_ctrl.s`) | 34 | Clause 22 preamble, header, turnaround, 2.5 MHz MDC, missing-PHY flag | register map, polling |
+| LIN commander (`lin_ctrl.s`) | 40 | break, sync, bit-error check, response timeout | PID parity, checksum, schedule |
+| LIN responder (`lin_resp.s`) | 67 | break detection, bit time measured on the sync byte, identifier lookup, prepared responses | response contents and checksum |
+| DMX512-A transmitter (`dmx512_tx.s`) | 14 | break, mark after break, slots | slot data (`uart_rx.s` receives) |
+| Modbus RTU link (`modbus_rtu.s`) | 79 | 8E1 with parity check, CRC16, 3.5-character silence, RS-485 driver enable | function codes, 1.5-character rule, retries |
+| SD card host, SPI mode (`sd_spi.s`) | 139 | commands with CRC7, responses, 512-byte blocks with CRC16, tokens, busy, timeouts | card setup, addresses, file system |
 | SWD host (`swd_host.s`) | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data and parity bits | parity, DP/AP transactions, retries on WAIT |
 | JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
 | CAN 2.0A node (`can_node.s`) | 130 | stuffing, CRC15, arbitration, ACK, bit and stuff errors | frame contents, retransmission, error counting, restart after an error |

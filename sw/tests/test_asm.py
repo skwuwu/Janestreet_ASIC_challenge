@@ -24,6 +24,12 @@ ROWS = {
     "jtag_ctrl.s": 44,
     "ws2812_tx.s": 7,
     "ps2_rx.s": 4,
+    "mdio_ctrl.s": 34,
+    "lin_ctrl.s": 40,
+    "lin_resp.s": 67,
+    "dmx512_tx.s": 14,
+    "modbus_rtu.s": 79,
+    "sd_spi.s": 139,
 }
 
 
