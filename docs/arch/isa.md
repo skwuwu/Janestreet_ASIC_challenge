@@ -308,8 +308,9 @@ filters. Programs handle it in one of two ways:
 
 - Accept it where the protocol resynchronizes on edges anyway. The CAN node
   (`programs/can_node.s`) reloads half a bit on every tick, so its own edges
-  move its sample point to the bus as seen through the transceiver.
-- Leave resync off and re-center in firmware: a row that waits for a received
+  move its sample point to the bus as seen through the transceiver. This also
+  stretches its bits, which CAN does not allow (section 12.8).
+- Leave resync off and re-center in firmware (as `programs/can_safe.s` does): a row that waits for a received
   edge issues `T=half`. The low-speed USB transceiver (`programs/usb_ls.s`)
   does this, and its transmit edges stay exactly on the bit grid.
 
@@ -938,13 +939,17 @@ framing, and the host owns everything that is not time-critical.
 | SD card host, SPI mode (`sd_spi.s`) | 139 | commands with CRC7, responses, 512-byte blocks with CRC16, tokens, busy, timeouts | card setup, addresses, file system |
 | SWD host (`swd_host.s`) | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data and parity bits | parity, DP/AP transactions, retries on WAIT |
 | JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
+| CAN node with fault confinement (`can_safe.s`) | 255 | the five error checks, error and overload frames, TEC/REC, error passive, bus-off recovery, automatic retransmission, extended frames (receive) | frame contents; sending extended frames is not supported |
 | CAN 2.0A node (`can_node.s`) | 130 | stuffing, CRC15, arbitration, ACK, bit and stuff errors | frame contents, retransmission, error counting, restart after an error |
 | Low-speed USB link (`usb_ls.s`) | 94 | SYNC, NRZI, stuffing, EOP, CRC16 | PIDs, CRC5, transactions |
 
 Limits that follow from this split, on purpose:
 
-- **CAN** has no error frames or fault confinement in firmware. A node that sees an
-  error stops and reports it, and the host restarts it.
+- **CAN** `can_node.s` has no error frames or fault confinement: a node that sees an
+  error stops and reports it, and the host restarts it. It also resynchronizes on
+  its own edges, which stretches the bits it sends by up to the loop delay after
+  every dominant edge. ISO 11898-1 does not allow that, and other nodes tolerate it
+  only within their SJW. `can_safe.s` has neither limit. Use it on a real bus.
 - **USB** handshakes must answer within the bus turnaround time (about 7.5 bit
   times). That is too short for a round trip through the host interface, so the
   USB program sends, receives and sniffs packets but is not a USB function.

@@ -16,8 +16,8 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
                               usb_host_words, usb_pid, usb_token, ws2812_decode,
                               LinBus, LinNode, MdioPhyPeer, SdCardPeer, lin_checksum, lin_pid,
-                              modbus_crc, modbus_wave, uart_8e1)
-from sw.tests import test_lin, test_mdio, test_modbus, test_sd
+                              CanRefNode, can_safe_events, can_safe_words, modbus_crc, modbus_wave, uart_8e1)
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
@@ -203,6 +203,30 @@ async def test_ps2_rx(dut):
     await b.run(until=lambda: len(agent.drains[0]) >= 2, limit=50_000)
     assert agent.drains[0] == [ps2_word(0x1C), ps2_word(0x5A)]
 
+
+
+@cocotb.test(skip=GL)
+async def test_can_confinement(dut):
+    """Both directions, a CRC error, a disturbed frame that is repeated, an extended frame."""
+    bit = test_can_safe.BIT
+    b = await make_board(dut, [program("can_safe.s", BIT=bit)])
+    await b.load_all()
+    peer = CanRefNode(bit, spoil=1)
+    bus = b.add(test_can_safe.Bus([peer]))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    ev = lambda k: [x for x in can_safe_events(agent.drains[0]) if x[0] == k]
+    await b.run(15 * bit)                                   # the chip has joined the bus
+    peer.queue += [(0x222, [0x5A], False), (0x1ABCDE5F, [0x11], True)]
+    await b.run(until=lambda: len(ev("rx")) == 2, limit=200_000)
+    bus.force.append((b.t + 100 * bit, 3 * bit, 1))
+    bus.force.append((b.t + 40 * bit, 8 * bit, 0))
+    agent.feed(0, can_safe_words(0, 0x7FF, [0xF0]))         # four words: one host transaction
+    await b.run(until=lambda: ev("sent"), limit=200_000)
+    await b.run(bit * 130)
+    assert ev("rx") == [("rx", 0x222, [0x5A], False), ("rx", 0x1ABCDE5F, [0x11], True)]
+    assert ev("err")[0][1] == 6 and peer.received == [(0x7FF, [0xF0], False)]
 
 
 @cocotb.test(skip=GL)

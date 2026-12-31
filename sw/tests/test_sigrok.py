@@ -10,8 +10,8 @@ import subprocess
 
 import pytest
 
-from sw.tests import test_lin, test_mdio, test_modbus, test_sd
-from sw.tests.harness import (Board, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd
+from sw.tests.harness import (Board, CanRefNode, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
                               lin_checksum, lin_pid, program)
 
 CLI = os.environ.get("SIGROK_CLI") or shutil.which("sigrok-cli")
@@ -26,6 +26,22 @@ def decode(tmp_path, board, pins, decoders, show):
     out = subprocess.run([CLI, "-i", str(raw), "-I", f"binary:numchannels={len(pins)}:samplerate=60000000",
                           "-P", decoders, "-A", show], capture_output=True, text=True, check=True).stdout
     return [ln.split(": ", 1)[1] for ln in out.splitlines() if ": " in ln]
+
+
+def test_can_frames(tmp_path):
+    # Our own frame, a standard and an extended one that we acknowledge.
+    peer = CanRefNode(60, [(0x555, [0x12, 0x34], False), (0x1ABCDE5F, [0x99], True)])
+    r = test_can_safe.Rig([peer], [(0x123, [0xDE, 0xAD])])
+    r.b.record("ui0")
+    r.until(lambda: len(peer.sent) == 2 and r.ev("sent"))
+    r.bits(15)
+    r.b.traces["ui0"][0] = 1             # before the bus model's first cycle
+    a = decode(tmp_path, r.b, ["ui0"], "can:can_rx=0:nominal_bitrate=1000000:sample_point=50", "can")
+    ids = [x for x in a if "ID" in x or "dentifier" in x]
+    assert sum("ACK slot: ACK" == x for x in a) == 3, a
+    assert not [x for x in a if "rror" in x or "NACK" in x], a
+    for want in ("0x123", "0x555", "0x1abcde5f"):
+        assert any(want in x.lower() for x in ids), ids
 
 
 def test_mdio_frames(tmp_path):

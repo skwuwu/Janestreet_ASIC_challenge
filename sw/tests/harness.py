@@ -1038,6 +1038,284 @@ class CanNodePeer:
 # ---------------------------------------------------------------- host
 
 
+# ---------------------------------------------------------------- CAN with fault confinement
+
+
+def can_ext_fields(ident, data=(), rtr=False):
+    """SOF to CRC of an extended (29-bit) frame."""
+    b = [0] + [ident >> (28 - i) & 1 for i in range(11)] + [1, 1]
+    b += [ident >> (17 - i) & 1 for i in range(18)] + [int(rtr), 0, 0]
+    b += [len(data) >> (3 - i) & 1 for i in range(4)]
+    if not rtr:
+        b += [d >> (7 - i) & 1 for d in data for i in range(8)]
+    crc = can_crc15(b)
+    return b + [crc >> (14 - i) & 1 for i in range(15)]
+
+
+class CanRefNode:
+    """Reference node with the fault confinement of ISO 11898-1, one step per bit.
+
+    frames: (ident, data, extended). `spoil`: number of frames to send with a wrong
+    CRC. `mute` never drives the bus (a shadow receiver for comparing counters).
+    """
+
+    def __init__(self, bit, frames=(), mute=False, spoil=0):
+        self.bit, self.queue, self.mute, self.spoil = bit, list(frames), mute, spoil
+        self.tx = self.nxt = self.prev = 1
+        self.cnt = 0
+        self.tec = self.rec = 0
+        self.st, self.n = "join", 0
+        self.received, self.sent, self.errors, self.overloads, self.lost = [], [], [], 0, 0
+        self.off = False
+
+    def passive(self):
+        return self.tec > 127 or self.rec > 127
+
+    def step(self, bus):
+        if self.prev and not bus and self.tx == 1:      # resynchronize, but not on own edges
+            self.cnt = 0
+            if self.st in ("idle", "susp") and not self.bits_due():
+                self.nxt = 1
+        else:
+            self.cnt = (self.cnt + 1) % self.bit
+            if self.cnt == 0:
+                self.tx = 1 if self.mute else self.nxt
+        self.prev = bus
+        if self.cnt == self.bit // 2:
+            self.sample(bus)
+
+    def bits_due(self):
+        return False
+
+    def begin(self, send):
+        self.st, self.raw, self.run, self.last, self.need = "frame", [], 0, None, None
+        self.phase, self.out, self.oi = "stuffed", None, 0
+        if send:
+            ident, data, ext = self.queue[0]
+            f = can_ext_fields(ident, data) if ext else can_fields(ident, data)
+            if self.spoil:
+                self.spoil -= 1
+                f[-1] ^= 1
+            self.out = can_stuff(f)
+            self.arb = 32 if ext else 12
+
+    def error(self, kind):
+        self.errors.append(kind)
+        sender = self.out is not None
+        was = self.passive()
+        if sender:
+            if not (kind == "ack" and was) and kind != "arbstuff":
+                self.tec += 8
+        else:
+            self.rec += 1
+        self.role = "tx" if sender else "rx"
+        if self.tec > 255:
+            self.st, self.n, self.occ, self.off, self.nxt = "off", 0, 0, True, 1
+            return
+        self.flag(was)
+
+    def flag(self, passive):
+        self.st, self.n, self.quiet, self.nxt = "flag", 0, passive, 1 if passive else 0
+
+    def overload(self):
+        self.overloads += 1
+        self.role = "ovl"
+        self.flag(False)
+
+    def sample(self, bus):
+        getattr(self, "s_" + self.st)(bus)
+
+    def s_join(self, bus):
+        self.n = self.n + 1 if bus else 0
+        if self.n == 11:
+            self.st = "idle"
+            self.idle(bus)
+
+    def s_off(self, bus):
+        self.n = self.n + 1 if bus else 0
+        if self.n == 11:
+            self.n, self.occ = 0, self.occ + 1
+            if self.occ == 128:
+                self.tec = self.rec = 0
+                self.off, self.st = False, "join"
+
+    def idle(self, bus):
+        """At the center of a recessive idle bit: may the next bit be our SOF?"""
+        self.nxt = 0 if self.queue and self.may_send else 1
+
+    may_send = True
+
+    def s_idle(self, bus):
+        if not bus:
+            self.begin(self.nxt == 0 and self.queue)
+            self.frame_bit(bus)
+            return
+        self.idle(bus)
+
+    def s_susp(self, bus):
+        if not bus:
+            self.begin(False)
+            self.frame_bit(bus)
+            return
+        self.n += 1
+        if self.n == 8:
+            self.st = "idle"
+            self.idle(bus)
+
+    def s_ifs(self, bus):
+        self.n += 1
+        if not bus:
+            if self.n < 3:
+                return self.overload()
+            self.begin(self.queue and not (self.passive() and self.was_tx))
+            return self.frame_bit(bus)
+        if self.n == 3:
+            if self.passive() and self.was_tx:
+                self.st, self.n = "susp", 0
+            else:
+                self.st = "idle"
+                self.idle(bus)
+
+    def s_flag(self, bus):
+        self.n += 1
+        if not self.quiet and bus and not self.mute:
+            self.errors.append("flagbit")
+            if self.role == "tx":
+                self.tec += 8
+            else:
+                self.rec += 8
+        if self.n == 6:
+            self.st, self.n, self.nxt = "wait", 0, 1
+
+    def s_wait(self, bus):
+        if bus:
+            self.st, self.n = "delim", 1
+            return
+        self.n += 1
+        if self.role == "rx" and self.n == 1 and not self.quiet or self.n % 8 == 0:
+            if self.role == "tx":
+                self.tec += 8
+            else:
+                self.rec += 8
+
+    def s_delim(self, bus):
+        self.n += 1
+        if not bus:
+            if self.n == 8:
+                return self.overload()
+            return self.error("form")
+        if self.n == 8:
+            self.st, self.n, self.was_tx = "ifs", 0, self.role == "tx"
+
+    def s_frame(self, bus):
+        self.frame_bit(bus)
+
+    def frame_bit(self, bus):
+        if self.phase == "stuffed":
+            if self.out is not None:
+                want = self.out[self.oi]
+                self.oi += 1
+                stuff = self.run == 5
+                if want != bus:
+                    if want and len(self.raw) <= self.arb and not (stuff and want):
+                        self.out = None                 # lost arbitration
+                        self.lost += 1
+                    else:
+                        return self.error("arbstuff" if stuff and want and len(self.raw) <= self.arb
+                                          else "bit")
+            if self.run == 5:
+                if bus == self.last:
+                    return self.error("stuff")
+                self.run, self.last = 1, bus
+            else:
+                self.raw.append(bus)
+                self.run = self.run + 1 if bus == self.last else 1
+                self.last = bus
+            b = self.raw
+            ext = len(b) > 13 and b[13] and b[12]
+            head = 39 if ext else 19
+            if len(b) == head:
+                dlc = int("".join(map(str, b[head - 4:head])), 2)
+                self.need = head + (0 if b[32 if ext else 12] else 8 * min(dlc, 8)) + 15
+            if self.need == len(b) and self.run != 5:
+                self.phase, self.nxt = "crcdel", 1
+            elif self.out is not None:
+                self.nxt = self.out[self.oi]
+            return
+        self.nxt = 1
+        if self.phase == "crcdel":
+            if not bus:
+                return self.error("form")
+            self.good = can_crc15(self.raw) == 0
+            self.phase = "ack"
+            if self.out is None and self.good:
+                self.nxt = 0
+        elif self.phase == "ack":
+            if self.out is not None and bus:
+                return self.error("ack")
+            self.phase, self.n = "tail", 0
+        else:
+            self.n += 1
+            if self.n == 1 and self.out is None and not self.good:
+                return self.error("crc")
+            if not bus:
+                if self.n == 8 and self.out is None:
+                    return self.overload()
+                return self.error("form")
+            if self.n == 7 and self.out is None:
+                self.received.append(self.raw_frame())
+                self.rec = max(self.rec - 1, 0) if self.rec <= 127 else 119
+            if self.n == 8:
+                self.was_tx = self.out is not None
+                if self.was_tx:
+                    self.sent.append(self.queue.pop(0))
+                    self.tec = max(self.tec - 1, 0)
+                self.st, self.n = "ifs", 0
+
+    def raw_frame(self):
+        b = self.raw
+        num = lambda x: int("".join(map(str, x)) or "0", 2)
+        ext = bool(b[13] and b[12])
+        head = 39 if ext else 19
+        body = b[head:-15]
+        return (num(b[1:12] + (b[14:32] if ext else [])),
+                [num(body[i:i + 8]) for i in range(0, len(body), 8)], ext)
+
+
+def can_safe_words(pos, ident, data=()):
+    """Host words of one frame for programs/can_safe.s, first word at ring position pos."""
+    w = can_host_words(ident, data)
+    return [pos] + w
+
+
+def can_safe_events(words):
+    """Host view of can_safe.s: ('rx', ident, data, ext), ('sent',), ('err', code, tec, rec), ..."""
+    ev, frame, i = [], [], 0
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if w >= 0x40:
+            frame.append(w)
+        elif w == 0x20:
+            ident, ctl, data = frame[0] >> 1 & 0x7FF, frame[1], frame[2:-1]
+            ext = bool(ctl & 0x20 and frame[0] & 1)
+            if ext:
+                ident = ident << 18 | (ctl & 0x1F) << 13 | (data[0] & 0xFFF) << 1 | data[1] >> 7 & 1
+                data = data[2:]
+            ev.append(("rx", ident, [d & 0xFF for d in data], ext))
+            frame = []
+        elif w in (0x10, 0x30, 0x31):
+            ev.append(({0x10: "sent", 0x30: "off", 0x31: "on"}[w],))
+            frame = []
+        else:
+            if i + 2 > len(words):
+                break
+            ev.append(("err", w, 255 - words[i], 255 - words[i + 1]))
+            i += 2
+            frame = []
+    return ev
+
+
 # ---------------------------------------------------------------- low-speed USB
 USB_ACK, USB_NAK, USB_IN, USB_OUT, USB_SETUP, USB_DATA0, USB_DATA1 = 0x2, 0xA, 0x9, 0x1, 0xD, 0x3, 0xB
 USB_J, USB_K, USB_SE0 = (0, 1), (1, 0), (0, 0)    # (D+, D-) at low speed
