@@ -17,7 +17,7 @@ module tre_host (
     output reg  [1:0]  reg_we,
     output reg  [2:0]  reg_idx,
     output reg  [15:0] reg_wdata,
-    output reg  [13:0] flag_clr,
+    output reg  [15:0] flag_clr,
     output reg  [1:0]  push,
     output reg  [15:0] push_data,
     output reg  [1:0]  pop,
@@ -42,7 +42,8 @@ module tre_host (
     output wire [31:0] cfg_crc,
     output wire [31:0] cfg_poly,
     output wire [31:0] cfg_res,
-    output wire [17:0] cfg_irq,
+    output wire [19:0] cfg_irq,
+    output wire [31:0] cfg_tmo,       // per engine timeout, unit 256 cycles
     output wire [9:0]  cfg_crcw1,     // CRC bank 1: width, polynomial, residue
     output wire [31:0] cfg_poly1,
     output wire [31:0] cfg_res1,
@@ -52,7 +53,7 @@ module tre_host (
     input  wire [1:0]  enabled,
     input  wire [15:0] pc,
     input  wire [11:0] fifo_counts,
-    input  wire [13:0] flags,
+    input  wire [15:0] flags,
     input  wire [191:0] regs,
     input  wire [31:0] rx_head,
     input  wire [1:0]  rx_avail,
@@ -66,13 +67,14 @@ module tre_host (
   reg [7:0]  entry   [0:1];
   reg [15:0] shiftc  [0:1];
   reg [15:0] trapc   [0:1];
-  reg [6:0]  resyncc [0:1];
+  reg [7:0]  resyncc [0:1];
   reg [15:0] lutc    [0:7];
   reg [8:0]  vpinc   [0:15];
   reg [12:0] crcc    [0:1];
   reg [15:0] polyc   [0:1];
   reg [15:0] resc    [0:1];
-  reg [8:0]  irqc    [0:1];
+  reg [9:0]  irqc    [0:1];
+  reg [15:0] tmoc    [0:1];
   reg [1:0]  bufc    [0:1];
   reg [4:0]  crcw1   [0:1];
   reg [15:0] polyc1  [0:1];
@@ -86,11 +88,12 @@ module tre_host (
       assign cfg_entry[8*g +: 8]   = entry[g];
       assign cfg_shift[16*g +: 16] = shiftc[g];
       assign cfg_trap[16*g +: 16]  = trapc[g];
-      assign cfg_resync[16*g +: 16] = {9'd0, resyncc[g]};
+      assign cfg_resync[16*g +: 16] = {8'd0, resyncc[g]};
+      assign cfg_tmo[16*g +: 16]   = tmoc[g];
       assign cfg_crc[16*g +: 16]   = {3'd0, crcc[g]};
       assign cfg_poly[16*g +: 16]  = polyc[g];
       assign cfg_res[16*g +: 16]   = resc[g];
-      assign cfg_irq[9*g +: 9]     = irqc[g];
+      assign cfg_irq[10*g +: 10]   = irqc[g];
       assign cfg_buf[2*g +: 2]     = bufc[g];
       assign cfg_crcw1[5*g +: 5]   = crcw1[g];
       assign cfg_poly1[16*g +: 16] = polyc1[g];
@@ -164,6 +167,8 @@ module tre_host (
     if (addr == 8'h00) rd_g_w = ID;
     else if (addr == 8'h01) rd_g_w = {6'd0, irq, imem_err, 6'd0, enabled};
     else if (addr >= 8'h08 && addr <= 8'h16) rd_g_w = {8'd0, osel[w_oi[3:0]]};
+    else if (addr == 8'h17) rd_g_w = tmoc[0];
+    else if (addr == 8'h18) rd_g_w = tmoc[1];
   end
 
   generate
@@ -173,10 +178,10 @@ module tre_host (
         case (w_o)
           5'h00: v = {8'd0, entry[g]};
           5'h01: v = {1'b0, enabled[g], fifo_counts[6*g + 3 +: 3], fifo_counts[6*g +: 3], pc[8*g +: 8]};
-          5'h02: v = {9'd0, flags[7*g +: 7]};
+          5'h02: v = {8'd0, flags[8*g +: 8]};
           5'h03: v = shiftc[g];
           5'h04: v = trapc[g];
-          5'h05: v = {9'd0, resyncc[g]};
+          5'h05: v = {8'd0, resyncc[g]};
           5'h06, 5'h07, 5'h08, 5'h09: v = lutc[4*g + w_li];
           5'h0A, 5'h0B, 5'h0C, 5'h0D, 5'h0E, 5'h0F, 5'h10, 5'h11:
             v = {7'd0, vpinc[8*g + w_vi[2:0]]};
@@ -184,7 +189,7 @@ module tre_host (
           5'h13: v = polyc[g];
           5'h14: v = resc[g];
           5'h15, 5'h16, 5'h17, 5'h18, 5'h19, 5'h1A: v = regs[96*g + 16*w_ri[2:0] +: 16];
-          5'h1B: v = {7'd0, irqc[g]};
+          5'h1B: v = {6'd0, irqc[g]};
           5'h1C: v = {3'd0, crcw1[g], 6'd0, bufc[g]};
           5'h1D: v = buf_levels[16*g +: 16];
           5'h1E: v = polyc1[g];
@@ -199,11 +204,11 @@ module tre_host (
   always @* begin
     ctrl_we = 1'b0; ctrl_run = 2'd0; ctrl_restart = 2'd0;
     reg_we = 2'd0; reg_idx = 3'd0; reg_wdata = {data_hi, bq};
-    flag_clr = 14'd0; push = 2'd0; push_data = {data_hi, bq}; pop = 2'd0;
+    flag_clr = 16'd0; push = 2'd0; push_data = {data_hi, bq}; pop = 2'd0;
     imem_we = 2'd0; bmem_we = 1'b0; imem_waddr = addr; imem_wdata = {row_sr, bq};
     if (byte_v && got_cmd) begin
       if (cmd == 8'h02 && got_addr && ph[0] && w_eng) begin
-        if (w_o == 5'h02) flag_clr[7*w_e +: 7] = bq[6:0];
+        if (w_o == 5'h02) flag_clr[8*w_e +: 8] = bq;
         if (w_o >= 5'h15 && w_o <= 5'h1A) begin
           reg_we[w_e] = 1'b1;
           reg_idx = w_ri[2:0];
@@ -233,8 +238,8 @@ module tre_host (
       bm_rd <= 1'b0; bm_wait <= 1'b0; bm_sel <= 1'b0; bm_ld <= 1'b0; bm_q <= 8'd0;
       rq_g <= 16'd0; rq_e0 <= 16'd0; rq_e1 <= 16'd0; rq_c <= 2'd0;
       for (i = 0; i < 2; i = i + 1) begin
-        entry[i] <= 8'd0; shiftc[i] <= 16'd0; trapc[i] <= 16'd0; resyncc[i] <= 7'd0;
-        crcc[i] <= 13'd0; polyc[i] <= 16'd0; resc[i] <= 16'd0; irqc[i] <= 9'd0;
+        entry[i] <= 8'd0; shiftc[i] <= 16'd0; trapc[i] <= 16'd0; resyncc[i] <= 8'd0; tmoc[i] <= 16'd0;
+        crcc[i] <= 13'd0; polyc[i] <= 16'd0; resc[i] <= 16'd0; irqc[i] <= 10'd0;
         bufc[i] <= 2'd0; crcw1[i] <= 5'd0; polyc1[i] <= 16'd0; resc1[i] <= 16'd0;
       end
       for (i = 0; i < 8; i = i + 1) lutc[i] <= 16'd0;
@@ -308,19 +313,21 @@ module tre_host (
                     ph <= 3'd0;
                     addr <= addr + 8'd1;
                     if (addr >= 8'h08 && addr <= 8'h16) osel[w_oi[3:0]] <= bq;
+                    else if (addr == 8'h17) tmoc[0] <= {data_hi, bq};
+                    else if (addr == 8'h18) tmoc[1] <= {data_hi, bq};
                     else if (w_eng) begin
                       case (w_o)
                         5'h00: entry[w_e] <= bq;
                         5'h03: shiftc[w_e] <= {data_hi, bq};
                         5'h04: trapc[w_e] <= {data_hi, bq};
-                        5'h05: resyncc[w_e] <= bq[6:0];
+                        5'h05: resyncc[w_e] <= bq;
                         5'h06, 5'h07, 5'h08, 5'h09: lutc[{w_e, w_o[1:0] - 2'd2}] <= {data_hi, bq};
                         5'h0A, 5'h0B, 5'h0C, 5'h0D, 5'h0E, 5'h0F, 5'h10, 5'h11:
                           vpinc[{w_e, w_vi[2:0]}] <= {data_hi[0], bq};
                         5'h12: crcc[w_e] <= {data_hi[4:0], bq};
                         5'h13: polyc[w_e] <= {data_hi, bq};
                         5'h14: resc[w_e] <= {data_hi, bq};
-                        5'h1B: irqc[w_e] <= {data_hi[0], bq};
+                        5'h1B: irqc[w_e] <= {data_hi[1:0], bq};
                         5'h1C: begin bufc[w_e] <= bq[1:0]; crcw1[w_e] <= data_hi[4:0]; end
                         5'h1E: polyc1[w_e] <= {data_hi, bq};
                         5'h1F: resc1[w_e] <= {data_hi, bq};

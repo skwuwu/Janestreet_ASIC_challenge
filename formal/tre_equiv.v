@@ -60,8 +60,11 @@ module tre_equiv (
       .h_push(h_push), .h_drop(h_drop), .h_push_data(h_push_data), .h_pop(h_pop),
       .h_rx_head(a_head), .seek(a_seek), .seek_addr(a_sa), .imem_addr(a_ia), .enabled(a_en), .pc(a_pc),
       .out(a_out), .oe(a_oe), .eq_state(a_st), .eq_fifo(a_f), .eq_decide(a_d), .eq_cfg(a_c), .eq_in(a_i));
-  tre_engine b (`CFG, .sig_n(sig), .sig_set(b_set), .sig_clr(b_clr),
-      .h_reg_we(q_reg_we), .h_reg_idx(q_reg_idx), .h_reg_wdata(q_reg_wdata), .h_flag_clr(q_flag_clr),
+  // The reference has no timeout: cfg_tmo is 0. The watchdog enable is free and
+  // the reference ignores it.
+  wire [2:0] b_wd;
+  tre_engine b (`CFG, .cfg_tmo(16'd0), .eq_wd(b_wd), .sig_n(sig), .sig_set(b_set), .sig_clr(b_clr),
+      .h_reg_we(q_reg_we), .h_reg_idx(q_reg_idx), .h_reg_wdata(q_reg_wdata), .h_flag_clr({1'b0, q_flag_clr}),
       .h_push(q_push), .h_drop(q_drop), .h_push_data(q_push_data), .h_pop(q_pop),
       .h_rx_head(b_head), .seek(b_seek), .seek_addr(b_sa), .imem_addr(b_ia), .enabled(b_en), .pc(b_pc),
       .out(b_out), .oe(b_oe), .eq_state(b_st), .eq_fifo(b_f), .eq_decide(b_d), .eq_cfg(b_c), .eq_in(b_i));
@@ -83,6 +86,7 @@ module tre_equiv (
     assert (a_en == b_en && a_pc == b_pc && a_out == b_out && a_oe == b_oe);
     assert (a_d[65:64] == b_d[65:64]);
     assert (a_i == b_i && a_c == b_c);
+    assert (b_wd == 3'd0);
     assert (a_ia == b_ia);
     if (a_en && !a_d[64]) assert (a_d[63:0] == b_d[63:0]);
   end

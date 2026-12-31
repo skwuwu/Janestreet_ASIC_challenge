@@ -34,6 +34,7 @@ module tre_engine (
     input  wire [4:0]  cfg_crcw1,     // CRC bank 1: width, polynomial, residue
     input  wire [15:0] cfg_poly1,
     input  wire [15:0] cfg_res1,
+    input  wire [15:0] cfg_tmo,       // timeout, unit 256 cycles, 0 = off
 
     input  wire [23:0] pads,
     input  wire [3:0]  sig_n,         // SIG including this cycle's set and clear
@@ -44,7 +45,7 @@ module tre_engine (
     input  wire        h_reg_we,
     input  wire [2:0]  h_reg_idx,
     input  wire [15:0] h_reg_wdata,
-    input  wire [6:0]  h_flag_clr,
+    input  wire [7:0]  h_flag_clr,
     input  wire        h_push,
     input  wire        h_drop,
     input  wire [15:0] h_push_data,
@@ -60,13 +61,14 @@ module tre_engine (
     output reg  [7:0]  pc,
     output wire [2:0]  tx_count,
     output wire [2:0]  rx_count,
-    output wire [6:0]  flags_out,
+    output wire [7:0]  flags_out,
     output reg  [95:0] regs,
     output reg  [7:0]  out,
     output reg  [7:0]  oe
 `ifdef FORMAL_EQ
     , output wire [215:0] eq_state, output wire [127:0] eq_fifo, output wire [65:0] eq_decide,
-      output wire [205:0] eq_cfg, output wire [55:0] eq_in
+      output wire [205:0] eq_cfg, output wire [55:0] eq_in,
+      output wire [2:0] eq_wd
 `endif
 );
 
@@ -83,6 +85,7 @@ module tre_engine (
   wire [7:0] trap_vec  = cfg_trap[15:8];
   wire [5:0] resync_pred = cfg_resync[5:0];
   wire       resync_en   = cfg_resync[6];
+  wire       wd_en       = cfg_resync[7];
   wire [4:0] crc_w    = cfg_crc[4:0];
   wire [1:0] crc_src  = cfg_crc[6:5];
   wire       rl_src_out = cfg_crc[7];
@@ -148,6 +151,13 @@ module tre_engine (
   reg [3:0]  rl;
   reg [3:0]  flags;
   reg        txu, rxo, hfull;
+  // Timeout: tmo rises cfg_tmo * 256 cycles after a restart or the last KICK.
+  // With wd_en, a second period without KICK halts the engine and releases its
+  // pins; wdf keeps it from running again until a restart (or a flag clear).
+  reg [7:0]  wt_pre;
+  reg [15:0] wt_cnt;
+  reg        wt_on, wt_last, wt_pz;        // cfg_tmo != 0, wt_cnt == 1, wt_pre == 0
+  reg        tmo, wdf;
 
   reg [15:0] txf [0:3];
   reg [15:0] rxf [0:3];
@@ -157,7 +167,7 @@ module tre_engine (
   assign tx_count  = tx_n;
   assign rx_count  = rx_n;
   assign h_rx_head = rxf[rx_rd];
-  assign flags_out = {hfull, rxo, txu, flags};
+  assign flags_out = {wdf, hfull, rxo, txu, flags};
 
   wire [15:0] tx_head = txf[tx_rd];
   wire        txe = (tx_n == 3'd0);
@@ -207,7 +217,7 @@ module tre_engine (
   end
   wire        crcm = ((n_crc & m_crc_b[n_bank]) == res_b[n_bank]);
   wire        run_p = (n_rl >= rl_len);
-  wire [63:0] P = {10'd0, run_p, crcm, lut_out, pbase};
+  wire [63:0] P = {9'd0, n_tmo, run_p, crcm, lut_out, pbase};
 
   // ------------------------------------------------------------ row fields
   // decide stage
@@ -233,6 +243,15 @@ module tre_engine (
   localparam OP_SHO = 4'd1, OP_SHI = 4'd2, OP_SHX = 4'd3, OP_PULL = 4'd4, OP_PUSH = 4'd5,
              OP_MOV = 4'd6, OP_XOR = 4'd7, OP_AND = 4'd8, OP_DEC = 4'd9, OP_MATCH = 4'd10,
              OP_CLR = 4'd11, OP_ACC = 4'd12, OP_FLAG = 4'd13, OP_SIG = 4'd14, OP_CTL = 4'd15;
+
+  // ------------------------------------------------------------ timeout
+  // Row t is in the execute stage while halt is up, row t+1 in the decide stage;
+  // that row is dropped and the pins are released instead.
+  reg         restart_q;                   // the execute stage restarts one cycle later
+  wire        kick   = executed && f_op == OP_CTL && f_a == 3'd6;
+  wire        wt_hit = enabled_q && wt_on && wt_last && wt_pz && !kick;
+  wire        n_tmo  = !kick && (tmo || wt_hit);
+  wire        halt   = wt_hit && tmo && wd_en && !restart_q;
 
   // ------------------------------------------------------------ next state
   reg        n_fetching, n_trun, n_bank, n_accon, n_rlb, n_z, n_trap, n_txu, n_rxo;
@@ -300,7 +319,7 @@ module tre_engine (
       executed  <= 1'b0;
     end else begin
       enabled_q <= enabled;
-      executed  <= d_exec;
+      executed  <= d_exec && !halt;
     end
     resync_q <= P[resync_pred];
     lv_q  <= lv;
@@ -507,7 +526,6 @@ module tre_engine (
   wire restart = ctrl_we && ctrl_restart;
   assign tx_nn = tx_flush ? 3'd0 : tx_n - {2'd0, tx_pop} + {2'd0, host_push_ok};
   assign rx_nn = rx_n + {2'd0, rx_push} - {2'd0, host_pop_ok};
-  reg  restart_q;                 // the execute stage restarts one cycle later
   always @(posedge clk) restart_q <= rst_n && restart;
 
   always @(posedge clk) begin
@@ -515,7 +533,8 @@ module tre_engine (
       enabled <= 1'b0;
       regs <= 96'd0;
     end else begin
-      if (ctrl_we) enabled <= ctrl_run;
+      if (ctrl_we) enabled <= ctrl_run && (ctrl_restart || !(wdf || halt));
+      else if (halt) enabled <= 1'b0;
       regs <= n_r;
       if (h_reg_we && h_reg_idx < 3'd6) regs[16*h_reg_idx +: 16] <= h_reg_wdata;
     end
@@ -528,6 +547,10 @@ module tre_engine (
       out <= 8'd0;
       oe <= 8'd0;
       trap_armed <= 1'b0;
+    end else if (halt) begin
+      fetching <= 1'b1;
+      out <= 8'd0;
+      oe <= 8'd0;
     end else begin
       pc <= n_pc;
       fetching <= n_fetching;
@@ -556,6 +579,8 @@ module tre_engine (
       txu <= 1'b0;
       rxo <= 1'b0;
       hfull <= 1'b0;
+      tmo <= 1'b0;
+      wdf <= 1'b0;
       seek <= 1'b0;
       tx_rd <= 2'd0;
       tx_n <= 3'd0;
@@ -578,6 +603,8 @@ module tre_engine (
       flags <= n_flags & ~h_flag_clr[3:0];
       txu <= n_txu & ~h_flag_clr[4];
       rxo <= n_rxo & ~h_flag_clr[5];
+      tmo <= n_tmo;
+      wdf <= (wdf | halt) & ~h_flag_clr[7];
       if (h_flag_clr[6]) hfull <= 1'b0;
       else if (h_drop || (h_push && !tx_room && !tx_flush)) hfull <= 1'b1;
 
@@ -592,6 +619,22 @@ module tre_engine (
     end
   end
 
+  // wt_last lags wt_cnt by a cycle; wt_cnt settles 255 cycles before it is used.
+  always @(posedge clk) begin
+    wt_on   <= (cfg_tmo != 16'd0);
+    wt_last <= (wt_cnt == 16'd1);
+    if (!rst_n || restart_q) begin
+      wt_pre <= 8'hFF;
+      wt_pz  <= 1'b0;
+      wt_cnt <= cfg_tmo;
+    end else if (enabled_q) begin
+      wt_pre <= (kick || wt_pz) ? 8'hFF : wt_pre - 8'd1;
+      wt_pz  <= !kick && (wt_pre == 8'd1);
+      if (kick || (wt_pz && wt_last)) wt_cnt <= cfg_tmo;
+      else if (wt_pz) wt_cnt <= wt_cnt - 16'd1;
+    end
+  end
+
   always @(posedge clk) if (tx_flush) seek_addr <= bval[7:0];
 
 `ifdef FORMAL_EQ
@@ -599,6 +642,7 @@ module tre_engine (
   assign eq_state = {regs, tc, psel, t_run, osr, oc, isr, ic, crc, acc_on, bank, rl, rlb, z,
                      flags, txu, rxo, hfull, tx_rd, tx_n, rx_rd, rx_n, seek};
   assign eq_fifo = {txf[3], txf[2], txf[1], txf[0], rxf[3], rxf[2], rxf[1], rxf[0]};
+  assign eq_wd = {tmo, wdf, wt_on};
   assign eq_decide = {trap_armed, fetching, P};
   assign eq_cfg = {out_bits_q, in_bits_q, ob_m1, ib_m1, m_out, m_in, ins_in,
                    cw_m1_b[1], cw_m1_b[0], m_crc_b[1], m_crc_b[0], poly_b[1], poly_b[0], res_b[1], res_b[0]};

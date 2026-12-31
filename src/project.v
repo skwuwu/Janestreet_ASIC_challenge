@@ -48,7 +48,7 @@ module tt_um_skwuwu_protocol_emu (
   wire [1:0]  ctrl_run, ctrl_restart, reg_we, push, pop, imem_we;
   wire [2:0]  reg_idx;
   wire [15:0] reg_wdata, push_data;
-  wire [13:0] flag_clr;
+  wire [15:0] flag_clr;
   wire [7:0]  imem_waddr;
   wire [63:0] imem_wdata;
   wire        bmem_we, bmem_re;
@@ -60,14 +60,15 @@ module tt_um_skwuwu_protocol_emu (
   wire [127:0] cfg_lut;
   wire [143:0] cfg_vpin;
   wire [119:0] outsel;
-  wire [17:0] cfg_irq;
+  wire [19:0] cfg_irq;
+  wire [31:0] cfg_tmo;
   reg         irq_q;
   wire        miso;
 
   wire [1:0]  enabled;
   wire [15:0] pc;
   wire [11:0] fifo_counts;
-  wire [13:0] flags;
+  wire [15:0] flags;
   wire [191:0] regs;
   wire [31:0] rx_head;
 
@@ -91,7 +92,7 @@ module tt_um_skwuwu_protocol_emu (
       .cfg_entry(cfg_entry), .cfg_shift(cfg_shift), .cfg_trap(cfg_trap), .cfg_resync(cfg_resync),
       .cfg_lut(cfg_lut), .cfg_vpin(cfg_vpin), .cfg_crc(cfg_crc), .cfg_poly(cfg_poly),
       .cfg_res(cfg_res), .cfg_irq(cfg_irq), .cfg_buf(cfg_buf),
-      .cfg_crcw1(cfg_crcw1), .cfg_poly1(cfg_poly1), .cfg_res1(cfg_res1), .outsel(outsel),
+      .cfg_crcw1(cfg_crcw1), .cfg_poly1(cfg_poly1), .cfg_res1(cfg_res1), .cfg_tmo(cfg_tmo), .outsel(outsel),
       .enabled(enabled), .pc(pc), .fifo_counts(fifo_counts), .flags(flags), .regs(regs),
       .rx_head(rx_head), .rx_avail(rx_avail), .buf_levels(buf_levels), .irq(irq_q)
   );
@@ -103,13 +104,13 @@ module tt_um_skwuwu_protocol_emu (
   // buffer row address stay valid for that cycle (proven in tre_host_props.vh).
   reg  [1:0]  x_reg_we, x_push, x_pop, x_restart;
   reg  [2:0]  x_reg_idx;
-  reg  [13:0] x_flag_clr;
+  reg  [15:0] x_flag_clr;
   reg         x_bmem_we, x_bmem_re;
   always @(posedge clk) begin
     x_reg_idx <= reg_idx;
     if (!rst_i) begin
       x_reg_we <= 2'd0; x_push <= 2'd0; x_pop <= 2'd0; x_restart <= 2'd0;
-      x_flag_clr <= 14'd0; x_bmem_we <= 1'b0; x_bmem_re <= 1'b0;
+      x_flag_clr <= 16'd0; x_bmem_we <= 1'b0; x_bmem_re <= 1'b0;
     end else begin
       x_reg_we <= reg_we; x_push <= push; x_pop <= pop;
       x_restart <= {2{ctrl_we}} & ctrl_restart;
@@ -131,14 +132,14 @@ module tt_um_skwuwu_protocol_emu (
       .cfg_entry(cfg_entry[7:0]), .cfg_shift(cfg_shift[15:0]), .cfg_trap(cfg_trap[15:0]),
       .cfg_resync(cfg_resync[15:0]), .cfg_lut(cfg_lut[63:0]), .cfg_vpin(cfg_vpin[71:0]),
       .cfg_crc(cfg_crc[15:0]), .cfg_poly(cfg_poly[15:0]), .cfg_res(cfg_res[15:0]),
-      .cfg_crcw1(cfg_crcw1[4:0]), .cfg_poly1(cfg_poly1[15:0]), .cfg_res1(cfg_res1[15:0]),
+      .cfg_crcw1(cfg_crcw1[4:0]), .cfg_poly1(cfg_poly1[15:0]), .cfg_res1(cfg_res1[15:0]), .cfg_tmo(cfg_tmo[15:0]),
       .pads(sync1), .sig_n(sig_n), .sig_set(sig_set[3:0]), .sig_clr(sig_clr[3:0]),
-      .h_reg_we(x_reg_we[0]), .h_reg_idx(x_reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(x_flag_clr[6:0]),
+      .h_reg_we(x_reg_we[0]), .h_reg_idx(x_reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(x_flag_clr[7:0]),
       .h_push(e_push[0]), .h_push_data(e_push_data[15:0]), .h_drop(e_drop[0]), .h_pop(e_pop[0]),
       .h_rx_head(e_rx_head[15:0]), .seek(seek[0]), .seek_addr(seek_addr[7:0]),
       .imem_addr(eng_addr[7:0]), .row(rows[63:0]),
       .enabled(enabled[0]), .pc(pc[7:0]), .tx_count(fifo_counts[2:0]), .rx_count(fifo_counts[5:3]),
-      .flags_out(flags[6:0]), .regs(regs[95:0]), .out(out[7:0]), .oe(oe[7:0])
+      .flags_out(flags[7:0]), .regs(regs[95:0]), .out(out[7:0]), .oe(oe[7:0])
   );
 
   tre_engine u_eng1 (
@@ -147,14 +148,14 @@ module tt_um_skwuwu_protocol_emu (
       .cfg_entry(cfg_entry[15:8]), .cfg_shift(cfg_shift[31:16]), .cfg_trap(cfg_trap[31:16]),
       .cfg_resync(cfg_resync[31:16]), .cfg_lut(cfg_lut[127:64]), .cfg_vpin(cfg_vpin[143:72]),
       .cfg_crc(cfg_crc[31:16]), .cfg_poly(cfg_poly[31:16]), .cfg_res(cfg_res[31:16]),
-      .cfg_crcw1(cfg_crcw1[9:5]), .cfg_poly1(cfg_poly1[31:16]), .cfg_res1(cfg_res1[31:16]),
+      .cfg_crcw1(cfg_crcw1[9:5]), .cfg_poly1(cfg_poly1[31:16]), .cfg_res1(cfg_res1[31:16]), .cfg_tmo(cfg_tmo[31:16]),
       .pads(sync1), .sig_n(sig_n), .sig_set(sig_set[7:4]), .sig_clr(sig_clr[7:4]),
-      .h_reg_we(x_reg_we[1]), .h_reg_idx(x_reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(x_flag_clr[13:7]),
+      .h_reg_we(x_reg_we[1]), .h_reg_idx(x_reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(x_flag_clr[15:8]),
       .h_push(e_push[1]), .h_push_data(e_push_data[31:16]), .h_drop(e_drop[1]), .h_pop(e_pop[1]),
       .h_rx_head(e_rx_head[31:16]), .seek(seek[1]), .seek_addr(seek_addr[15:8]),
       .imem_addr(eng_addr[15:8]), .row(rows[127:64]),
       .enabled(enabled[1]), .pc(pc[15:8]), .tx_count(fifo_counts[8:6]), .rx_count(fifo_counts[11:9]),
-      .flags_out(flags[13:7]), .regs(regs[191:96]), .out(out[15:8]), .oe(oe[15:8])
+      .flags_out(flags[15:8]), .regs(regs[191:96]), .out(out[15:8]), .oe(oe[15:8])
   );
 
   always @(posedge clk) begin
@@ -223,13 +224,15 @@ module tt_um_skwuwu_protocol_emu (
 
   // ------------------------------------------------------------ IRQ
   // Per engine: flags [6:0] masked by cfg_irq[6:0], a word for the host
-  // (cfg_irq[7]), room for host words (cfg_irq[8]). Registered, OR of engines.
+  // (cfg_irq[7]), room for host words (cfg_irq[8]), watchdog flag [7]
+  // (cfg_irq[9]). Registered, OR of engines.
   wire [1:0] eng_irq;
   generate
     for (g = 0; g < 2; g = g + 1) begin : g_irq
-      assign eng_irq[g] = |(flags[7*g +: 7] & cfg_irq[9*g +: 7])
-                          | (cfg_irq[9*g + 7] & irq_rx[g])
-                          | (cfg_irq[9*g + 8] & irq_tx[g]);
+      assign eng_irq[g] = |(flags[8*g +: 7] & cfg_irq[10*g +: 7])
+                          | (cfg_irq[10*g + 7] & irq_rx[g])
+                          | (cfg_irq[10*g + 8] & irq_tx[g])
+                          | (cfg_irq[10*g + 9] & flags[8*g + 7]);
     end
   endgenerate
   always @(posedge clk) begin

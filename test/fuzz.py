@@ -70,7 +70,7 @@ def random_row(rng, n_rows, pc, live=()):
         if op == isa.OP_ACC:
             f["dp_a"], f["dp_b"] = rng.randint(0, isa.ACC_BANK1), 0
         elif op == isa.OP_CTL:          # mostly arm the trap: it gets stalled engines moving
-            f["dp_a"] = isa.CTL_TRAP_ON if rng.random() < 0.6 else rng.randint(0, isa.CTL_SEEK)
+            f["dp_a"] = isa.CTL_TRAP_ON if rng.random() < 0.6 else rng.choice(isa.CTL_OPS)
         elif op in (isa.OP_FLAG, isa.OP_SIG):
             f["dp_a"], f["dp_b"] = rng.randint(0, 1), rng.randint(0, 3)
         elif op == isa.OP_MATCH:
@@ -124,7 +124,11 @@ def random_config(rng, n_rows):
     c.outputs = {}
     # level sources (RX not empty, TX not full) and single flags toggle the
     # IRQ often; a random mask is usually stuck high on some sticky flag
-    c.irq_mask = rng.choice([1 << 7, 1 << 8, 1 << rng.randrange(7), rng.randrange(1 << 9)])
+    c.irq_mask = rng.choice([1 << 7, 1 << 8, 1 << rng.randrange(7), rng.randrange(1 << 10)])
+    if rng.random() < 0.7:
+        c.timeout, c.watchdog = rng.randint(1, 3), rng.random() < 0.3
+        if c.watchdog and rng.random() < 0.5:
+            c.irq_mask = 1 << 9
     c.buf_tx, c.buf_rx = rng.random() < 0.5, rng.random() < 0.5
     return c
 
@@ -216,7 +220,7 @@ class HostChaos(HostAgent):
                 reg = self.rng.randrange(isa.NUM_REGS)
                 yield from self.txn(write_regs(ebase(e) + 0x15 + reg, [self.rng.randint(0, 0xFFFF)]))
             elif r < 0.88:
-                yield from self.txn(write_regs(ebase(e) + 0x02, [self.rng.randrange(0x80)]))
+                yield from self.txn(write_regs(ebase(e) + 0x02, [self.rng.randrange(0x100)]))
             elif r < 0.95:
                 yield from self.kick(e)
             else:

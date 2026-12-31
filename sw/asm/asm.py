@@ -23,8 +23,12 @@ Directives (engine configuration, one per line):
     .resync COND             timer resync predicate
     .irq [EVENT ...] [pin=PHYS] [inv]
                              IRQ sources of this engine: f0-f3, txu, rxo, hfull, rx (RX FIFO
-                             not empty), tx (TX FIFO not full); pin routes the chip IRQ to PHYS
+                             not empty), tx (TX FIFO not full), wdog (watchdog stop); pin routes the chip IRQ to PHYS
     .buffer [tx] [rx]        extend this engine's TX and/or RX FIFO with a 255-word ring
+    .timeout CYCLES [watchdog]
+                             TMO becomes true CYCLES clock cycles (rounded up to a multiple of
+                             256) after a restart or the last KICK; with watchdog, a second
+                             period without KICK stops the engine and releases its pins
     .entry LABEL
 """
 
@@ -78,7 +82,9 @@ class EngineConfig:
     rl_mode: str = "ones"
     rl_len: int = 8
     resync_pred: int | None = None
-    irq_mask: int = 0                            # flags [6:0], RX not empty [7], TX not full [8]
+    irq_mask: int = 0                            # flags [6:0], RX not empty [7], TX not full [8], watchdog [9]
+    timeout: int = 0                             # units of 256 cycles, 0 = off
+    watchdog: bool = False
     buf_tx: bool = False                         # TX / RX FIFO extension
     buf_rx: bool = False
     regs: list = field(default_factory=lambda: [0] * isa.NUM_REGS)
@@ -298,7 +304,7 @@ class _Assembler:
             cfg.resync_pred = pid
         elif d == ".irq":
             events = {"f0": 0, "f1": 1, "f2": 2, "f3": 3, "txu": 4, "rxo": 5, "hfull": 6,
-                      "rx": 7, "tx": 8}
+                      "rx": 7, "tx": 8, "wdog": 9}
             o = self.kv(args, line)
             for k in o:
                 if k in events:
@@ -317,6 +323,12 @@ class _Assembler:
                 raise AsmError(".buffer [tx] [rx]", line)
             cfg.buf_tx |= "tx" in args
             cfg.buf_rx |= "rx" in args
+        elif d == ".timeout":
+            cfg.watchdog = args[-1:] == ["watchdog"]
+            cycles = _eval(" ".join(args[:-1] if cfg.watchdog else args) or "0", self.consts, line)
+            cfg.timeout = -(-cycles // isa.TIMEOUT_UNIT)
+            if not 1 <= cfg.timeout <= 0xFFFF:
+                raise AsmError(".timeout: 1 to 16776960 cycles", line)
         elif d == ".entry":
             self.pending_entry = (args[0], line)
         else:
@@ -412,6 +424,10 @@ class _Assembler:
             need(0)
             f["dp_op"] = isa.OP_CTL
             f["dp_a"] = isa.CTL_STUFF
+        elif mn == "KICK":
+            need(0)
+            f["dp_op"] = isa.OP_CTL
+            f["dp_a"] = isa.CTL_KICK
         elif mn == "SEEK":
             need(1)
             f["dp_op"] = isa.OP_CTL
@@ -472,7 +488,7 @@ class _Assembler:
                 continue
             if have["dp"] and item.split()[0].upper() in (
                     "SHO", "SHI", "SHX", "PULL", "PUSH", "MOV", "XOR", "AND", "DEC", "MATCH", "CLR",
-                    "ACC", "FLAG", "SIG", "TRAP", "STUFF", "SEEK"):
+                    "ACC", "FLAG", "SIG", "TRAP", "STUFF", "SEEK", "KICK"):
                 raise AsmError("two datapath ops", line)
             if self.dp(item, f, line):
                 have["dp"] = True

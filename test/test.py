@@ -21,6 +21,7 @@ from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
+from sw.tests.test_timeout import HANG
 from sw.tests.test_jtag import RESET_TO_IDLE, dr_scan, ir_scan
 from fuzz import HOST_PINS, HostChaos, PadNoise, check_state, fill_buffer, random_case
 from sw.asm import isa
@@ -451,6 +452,46 @@ async def test_irq(dut):
     assert not irq()
     mask = await b.host_do(read_regs(ebase(0) + 0x1B, 1))
     assert words_from(mask, 2) == [0x081]
+
+
+@cocotb.test()
+async def test_watchdog(dut):
+    """Firmware that hangs while it holds a bus: the chip lets go, flags it and
+    raises the IRQ; only a restart revives the engine. The other engine runs on."""
+    b = await make_board(dut, [assemble(HANG.format(timeout="500 watchdog", wait="TMO")),
+                               assemble(".pin X 0 uo3\n.reg R0 9\nT=R0\nl: WAIT TICK, X.out=~ -> l")])
+    await b.load_all()
+    regs = await b.host_do(read_regs(0x17, 2))
+    assert words_from(regs, 2) == [2, 0]
+    b.record("uo1", "uo3")
+    oe = lambda: b.sys.uio_oe & 1
+    for _ in range(2):
+        await b.start()
+        t0 = b.t
+        await b.run(until=oe, limit=200)
+        assert not b.level["uo6"]
+        await b.run(until=lambda: not oe(), limit=1200)
+        assert 980 < b.t - t0 < 1060
+        await b.run(5)
+        assert b.level["uo6"] and not b.level["uo1"]
+        ups = [i for i, v in enumerate(b.traces["uo1"]) if v]
+        assert 500 < len(ups) % 1000 < 530      # TMO came first and the row after it ran
+        await b.host_do([0x04, 3, 0])           # run without restart
+        await b.run(50)
+        st = words_from(await b.host_do(read_regs(ebase(0) + 0x01, 2)), 2)
+        assert not oe() and not st[0] & 0x4000 and st[1] == 0x80
+        b.traces["uo1"].clear()
+    n = len(b.traces["uo3"])
+    e = [i for i in range(1, n) if b.traces["uo3"][i] != b.traces["uo3"][i - 1]]
+    assert e[-1] > n - 20
+    await b.host_do(write_regs(ebase(0) + 0x02, [0x80]))
+    await b.run(10)
+    assert not b.level["uo6"]
+    # with the flag cleared a plain run resumes the row it had reached, pins released
+    pc = st[0] & 0xFF
+    await b.host_do([0x04, 3, 0])
+    st = words_from(await b.host_do(read_regs(ebase(0) + 0x01, 1)), 2)
+    assert st[0] & 0x4000 and st[0] & 0xFF == pc and not oe()
 
 
 @cocotb.test()

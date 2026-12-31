@@ -167,7 +167,7 @@
     end
     if (f_past_valid && (!$past(rst_n) || $past(restart_q))) begin
       assert (!t_run && tc == 16'd0 && !acc_on && !bank);
-      assert (flags == 4'd0 && !txu && !rxo && !hfull);
+      assert (flags == 4'd0 && !txu && !rxo && !hfull && !tmo && !wdf);
       assert (tx_n == 3'd0 && rx_n == 3'd0);
     end
   end
@@ -178,8 +178,11 @@
     if (sp_live) begin
       // a stopped engine is frozen: only the host may touch it
       if (!$past(enabled)) begin
-        assert (pc == $past(pc) && fetching == $past(fetching));
-        assert (out == $past(out) && oe == $past(oe));
+        assert (pc == $past(pc));
+        if (!$past(halt)) begin
+          assert (fetching == $past(fetching));
+          assert (out == $past(out) && oe == $past(oe));
+        end
         assert (trap_armed == $past(trap_armed));
       end
     end
@@ -196,9 +199,11 @@
     end
     if (sp_live) begin
       // the first enabled cycle after a restart only fetches
-      if ($past(enabled && fetching)) assert (!fetching && pc == $past(pc));
+      if ($past(enabled && fetching)) assert (fetching == $past(halt) && pc == $past(pc));
       // the PC moves only by an executed row or a taken trap
-      if ($past(d_exec))
+      if ($past(halt))
+        assert (pc == $past(pc) && fetching && !executed);
+      else if ($past(d_exec))
         assert (pc == $past(f_tgt) || pc == $past(pc) + 8'd1);
       else if ($past(sp_trap))
         assert (pc == $past(trap_vec) && !trap_armed);
@@ -212,8 +217,9 @@
     end
     if (sp_live) begin
       // pins change only on an executed row, at most two bits (two pin slots)
-      if (!$past(d_exec)) assert (out == $past(out) && oe == $past(oe));
-      assert (sp_pop16({out ^ $past(out), oe ^ $past(oe)}) <= 5'd2);
+      if ($past(halt)) assert (out == 8'd0 && oe == 8'd0);
+      else if (!$past(d_exec)) assert (out == $past(out) && oe == $past(oe));
+      if (!$past(halt)) assert (sp_pop16({out ^ $past(out), oe ^ $past(oe)}) <= 5'd2);
     end
     if (sx_live) begin
       // a register changes only by a host write or by an executed row that
@@ -231,6 +237,33 @@
         assert ($past(executed) && $past(f_tmr) != 3'd0 && $past(f_tmr) <= 3'd4);
       if (!$past(t_run) && !($past(executed) && $past(f_tmr) != 3'd0))
         assert (tc == $past(tc));
+    end
+  end
+
+  // ---- timeout and watchdog
+  // f_dead: the watchdog stopped the engine, and neither a restart nor a clear
+  // of its flag has come since. No row, host strobe or run command gets the
+  // engine going or drives a pin in that state.
+  reg f_dead = 1'b0;
+  always @(posedge clk) begin
+    if (!rst_n || restart) f_dead <= 1'b0;
+    else if (halt) f_dead <= !h_flag_clr[7];
+    else if (h_flag_clr[7]) f_dead <= 1'b0;
+  end
+  always @* begin
+    if (rst_n && f_past_valid) begin
+      if (f_dead) assert (!enabled && out == 8'd0 && oe == 8'd0 && (wdf || restart_q));
+      if (halt) assert (tmo && wd_en && !kick);
+      if (n_tmo) assert (!kick);
+      assert (wt_pz == (wt_pre == 8'd0));
+    end
+  end
+  always @(posedge clk) begin
+    if (sx_live) begin
+      // TMO rises only at the end of a period and falls only on KICK
+      if (tmo && !$past(tmo)) assert ($past(wt_hit));
+      if (!tmo && $past(tmo)) assert ($past(kick));
+      if (wdf && !$past(wdf)) assert ($past(halt) && (!enabled || restart_q));
     end
   end
 

@@ -54,8 +54,26 @@ class Engine:
         self.hfull = 0                  # host pushed into a full TX FIFO
         self.flushed = False            # SEEK executed in this cycle
         self.seek = None                # SEEK of the previous cycle: new TX ring position
+        self.wt_pre, self.wt_cnt = isa.TIMEOUT_UNIT - 1, c.timeout
+        self.tmo = 0
+        self.wd_flag = 0                # stopped by the watchdog
+        self.halt = False               # the watchdog stops the engine in the next cycle
         self.cycles = 0
         self.rows_executed = 0
+
+    def control(self, run, restart):
+        """Host control command: a watchdog stop holds until a restart."""
+        if restart:
+            self.restart()
+        self.enabled = bool(run) and (self.halt or not self.wd_flag)
+
+    def release(self):
+        """Watchdog stop: no row runs, all pins released, refetch if ever resumed."""
+        self.halt = False
+        self.enabled = False
+        self.fetching = True
+        self.out = [0] * isa.NUM_VPINS
+        self.oe = [0] * isa.NUM_VPINS
 
     # ---- helpers on pre-state ------------------------------------------
     def s_bit(self):
@@ -121,6 +139,7 @@ class Engine:
         w, _, residue = self.crc_params()
         table.append(int((self.crc & _mask(w)) == (residue & _mask(w))))
         table.append(int(self.rl >= c.rl_len))
+        table.append(self.tmo)
         return table, tick
 
     # ---- bit stream side effects ----------------------------------------
@@ -189,9 +208,12 @@ class Engine:
         next_pc = self.pc
         trap_taken = False
         decided = []                    # (role, predicate id, value) evaluated this cycle
-        if c.trap_pred is not None and self.trap_armed and not self.fetching:
+        halted = self.halt
+        if c.trap_pred is not None and self.trap_armed and not self.fetching and not halted:
             decided.append(("trap", c.trap_pred, P[c.trap_pred]))
-        if self.fetching:
+        if halted:
+            self.release()
+        elif self.fetching:
             self.fetching = False
         elif self.trap_armed and c.trap_pred is not None and P[c.trap_pred]:
             trap_taken = True
@@ -341,11 +363,29 @@ class Engine:
                 self.txf.clear()
                 self.flushed = True
                 self.seek = bval & 0xFF
+        self._timeout(op == isa.OP_CTL and a == isa.CTL_KICK)
 
         self.pc = next_pc
         self.last = {"executed": executed, "trap": trap_taken, "decided": decided,
                      "op": f["dp_op"] if executed else None, "tmr": f["tmr"] if executed else None}
         return sig_set, sig_clr
+
+
+    def _timeout(self, kick):
+        c = self.cfg
+        if kick:
+            self.wt_pre, self.wt_cnt, self.tmo = isa.TIMEOUT_UNIT - 1, c.timeout, 0
+        elif self.wt_pre:
+            self.wt_pre -= 1
+        else:
+            self.wt_pre = isa.TIMEOUT_UNIT - 1
+            self.wt_cnt = (self.wt_cnt - 1) & 0xFFFF
+            if c.timeout and self.wt_cnt == 0:
+                self.wt_cnt = c.timeout
+                if self.tmo and c.watchdog:
+                    self.halt = True
+                    self.wd_flag = 1
+                self.tmo = 1
 
 
 class Buffer:
@@ -526,10 +566,11 @@ class System:
         self.engines[e].r[r] = value & isa.WORD_MASK
 
     def flags(self, e):
-        """Engine flags register: F0-F3, TX underflow, RX overflow, host push to full."""
+        """Engine flags register: F0-F3, TX underflow, RX overflow, host push to full,
+        watchdog stop."""
         eng = self.engines[e]
         return (sum(f << i for i, f in enumerate(eng.flags)) | eng.hw_flags["tx_underflow"] << 4
-                | eng.hw_flags["rx_overflow"] << 5 | eng.hfull << 6)
+                | eng.hw_flags["rx_overflow"] << 5 | eng.hfull << 6 | eng.wd_flag << 7)
 
     def clear_flags(self, e, mask):
         """Host write-1-to-clear of the flags register."""
@@ -543,6 +584,8 @@ class System:
             eng.hw_flags["rx_overflow"] = 0
         if mask & 0x40:
             eng.hfull = 0
+        if mask & 0x80:
+            eng.wd_flag = 0
 
     def irq_level(self):
         """OR over engines of masked flags, a word for the host, room for host words."""
@@ -551,7 +594,8 @@ class System:
             rx = self.buf.hold[e] if eng.cfg.buf_rx else eng.rxf
             tx = self.buf.tx_level(e) < isa.RING_WORDS // 2 if eng.cfg.buf_tx \
                 else len(eng.txf) < isa.FIFO_DEPTH
-            if self.flags(e) & m & 0x7F or m >> 7 & 1 and rx or m >> 8 & 1 and tx:
+            if self.flags(e) & m & 0x7F or m >> 7 & 1 and rx or m >> 8 & 1 and tx \
+                    or m >> 9 & 1 and eng.wd_flag:
                 return 1
         return 0
 
@@ -597,6 +641,8 @@ class System:
                 s, c = e.step(lv, self.sig)
                 sig_set |= s
                 sig_clr |= c
+            elif e.halt:
+                e.release()
         for e, lv in zip(self.engines, level_sets):
             e.update_inputs(self.sync2, lv)
         self.buf.end()

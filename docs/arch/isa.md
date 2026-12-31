@@ -146,6 +146,7 @@ MISO) must sit on `uio`. Up to four I2C buses can coexist.
 | `out[7:0]`, `oe[7:0]` | 16 | Virtual pin output and output-enable latches |
 | `F[3:0]` | 4 | Host-visible sticky flags |
 | `TRAP_ARMED` | 1 | |
+| Timeout | 8 + 16 | Prescaler and counter; `TMO` and the watchdog-stop flag (section 8.3) |
 
 The host writes the per-engine configuration (section 11):
 
@@ -156,6 +157,7 @@ The host writes the per-engine configuration (section 11):
 - per-virtual-pin input select, invert and filter length
 - LFSR width, polynomial and residue
 - resync predicate
+- timeout and watchdog enable
 - run-length source, mode and length
 
 ## 5. Row format (64 bits)
@@ -245,7 +247,8 @@ decision and the next-address mux (section 10).
 | `0x30`–`0x33` | `C0`–`C3` | Condition LUT slots |
 | `0x34` | `CRCM` | `CRC` equals the configured residue |
 | `0x35` | `RUN` | `RL >= RL_LEN` (a stuff bit is due) |
-| `0x36`–`0x3F` | — | Reserved |
+| `0x36` | `TMO` | Timeout: no `KICK` for the configured time (section 8.3) |
+| `0x37`–`0x3F` | — | Reserved |
 
 **Condition LUT slots.** Each slot holds two predicate ids `pa` and `pb` from
 `0x00`–`0x2F` and a 4-bit truth table: `Cn = lut[{pa, pb}]`. This is how a
@@ -337,7 +340,7 @@ operand `b` is the zero-extended `IMM8`. This is allowed only for `MOV`, `XOR`,
 | C | `ACC a` | `CRC` control, see below; `b` must be 0 |
 | D | `FLAG a, b` | `a`: 0 clear, 1 set host flag `F[b]` |
 | E | `SIG a, b` | `a`: 0 clear, 1 set global `SIG[b]` (set wins over clear) |
-| F | `CTL a, b` | `a`: 0 `TRAP off`, 1 `TRAP on`, 2 `STUFF`, 3 `SEEK b` (section 8.2); 4–7 reserved |
+| F | `CTL a, b` | `a`: 0 `TRAP off`, 1 `TRAP on`, 2 `STUFF`, 3 `SEEK b` (section 8.2), 6 `KICK` (section 8.3); 4, 5 and 7 reserved |
 
 `ACC a` sub-ops: 0 `CRC <- 0`; 1 `CRC <-` all ones (common CRC preset); 2 invert
 all `w` bits; 3 accumulate on; 4 accumulate off; 5 `CRC <- CRC << 1` without
@@ -405,10 +408,11 @@ FIFO, 16 bits x 4 entries each. Each of them can be extended by a 255-word ring
 in the buffer memory (section 8.2).
 
 **Flags.** Each engine has `F0`–`F3` (set by firmware), TX underflow, RX
-overflow and a host-side flag for a push into a full TX FIFO. All are sticky,
+overflow, a host-side flag for a push into a full TX FIFO and the watchdog stop
+(section 8.3). All are sticky,
 and the host clears them with write-1-to-clear.
 
-**IRQ.** Each engine has a source mask (host register `E+0x1B`) over its seven
+**IRQ.** Each engine has a source mask (host register `E+0x1B`) over its eight
 flags, "RX FIFO not empty" and "TX FIFO not full". The chip `IRQ` is the OR over
 engines of the masked sources, registered: it follows a condition two
 cycles later. With the FIFO extension on, "RX FIFO not empty" means a word is ready for
@@ -494,6 +498,36 @@ Rules:
 
 The memory has one port. Each cycle it serves the first of: a host write, a host
 row read, an RX drain, a TX refill, a fetch for the host.
+
+### 8.3 Timeout and watchdog
+
+Each engine has a second counter that only measures "nothing happened for too
+long". It leaves the bit timer free and needs no rows.
+
+- The host sets the time in units of 256 cycles (4.27 us at 60 MHz) in the
+  global register `0x17 + e`; 0 switches it off. The longest time is 280 ms.
+  Assembler: `.timeout CYCLES [watchdog]`, rounded up to the next unit.
+- The counter starts at a restart and at every `KICK` (`CTL` 6). It runs while
+  the engine runs. `KICK` in cycle t makes `TMO` false from the next row on, and
+  true again from cycle t + 256 N + 1.
+- `TMO` stays true until the next `KICK`. A row can wait or branch on it, and the
+  trap can use it, which also ends a stalled `WAIT` (`.trap TMO -> label`).
+- With the watchdog on (`E+0x05[7]`), a second full time without `KICK` stops the
+  engine. All `out` and `oe` bits go to 0, as after a restart; no further row
+  runs; flag bit 7 is set and can raise the IRQ (`E+0x1B[9]`, `.irq wdog`). Pins
+  behind the crossbar inversion go to 1. A `uo` pin has no output enable, so its
+  idle level should be the restart level (`oinv` for idle high).
+- A stopped engine stays stopped until the host restarts it. A run command without
+  restart does nothing, unless the host cleared flag bit 7 first; the engine
+  then continues at the row it had reached, with its pins released.
+- The other engine, `SIG` and the FIFOs are not affected.
+
+Proven for every program and host behavior (`formal/tre_engine_props.vh`): after a
+watchdog stop no pin is driven until a restart or a clear of the flag. With the
+timeout off the engine equals the one before this feature (`formal/equiv.sby`).
+
+The watchdog catches firmware that hangs or loops without `KICK`. It does not
+catch firmware that keeps kicking while it does the wrong thing.
 
 ## 9. IO conditioning and derived limits
 
@@ -661,19 +695,20 @@ ignore writes.
 | `0x00` | ID | `0x5452` |
 | `0x01` | Global status | `[1:0]` running mask, `[8]` IMEM write error (sticky), `[9]` `IRQ` |
 | `0x08`–`0x16` | Output crossbar, physical pins `uo0`–`uo6`, `uio0`–`uio7` | `[0]` enable, `[1]` invert, `[3:2]` engine, `[6:4]` virtual pin, `[7]` drive `IRQ` instead (oe = 1) |
+| `0x17`, `0x18` | Timeout of engine 0, 1 | Units of 256 cycles, 0 = off (section 8.3) |
 | `E+0x00` | Entry row | `[7:0]` |
 | `E+0x01` | Engine status (read only) | `[7:0]` PC, `[10:8]` TX FIFO level, `[13:11]` RX FIFO level, `[14]` running |
-| `E+0x02` | Flags, write 1 to clear | `[3:0]` `F0`–`F3`, `[4]` TX underflow, `[5]` RX overflow, `[6]` host push to a full TX FIFO |
+| `E+0x02` | Flags, write 1 to clear | `[3:0]` `F0`–`F3`, `[4]` TX underflow, `[5]` RX overflow, `[6]` host push to a full TX FIFO, `[7]` stopped by the watchdog |
 | `E+0x03` | Shift config | `[4:0]` out bits, `[5]` OSR MSB first, `[6]` fill, `[7]` autopull, `[12:8]` in bits, `[13]` ISR MSB first, `[14]` autopush |
 | `E+0x04` | Trap | `[5:0]` predicate, `[6]` enable, `[15:8]` vector row |
-| `E+0x05` | Resync | `[5:0]` predicate, `[6]` enable |
+| `E+0x05` | Resync, watchdog | `[5:0]` resync predicate, `[6]` resync enable, `[7]` watchdog enable |
 | `E+0x06`–`0x09` | Condition LUTs `C0`–`C3` | `[5:0]` predicate A, `[11:6]` predicate B, `[15:12]` truth table |
 | `E+0x0A`–`0x11` | Virtual pins 0–7 | `[4:0]` physical select, `[5]` invert, `[7:6]` filter (0, 2, 4, 8 cycles), `[8]` enable |
 | `E+0x12` | CRC / run-length config | `[4:0]` CRC width (1–16), `[6:5]` CRC source (0 in, 1 out, 2 both), `[7]` run-length stream (0 in, 1 out), `[8]` run-length mode (0 ones, 1 equal bits), `[12:9]` run-length threshold (1–8) |
 | `E+0x13` | CRC polynomial | |
 | `E+0x14` | CRC residue | |
 | `E+0x15`–`0x1A` | `R0`–`R5` | Read returns the live register |
-| `E+0x1B` | IRQ mask | `[6:0]` flags as in `E+0x02`, `[7]` RX FIFO not empty, `[8]` TX FIFO not full |
+| `E+0x1B` | IRQ mask | `[6:0]` flags as in `E+0x02`, `[7]` RX FIFO not empty, `[8]` TX FIFO not full, `[9]` watchdog stop |
 | `E+0x1C` | FIFO extension, CRC bank 1 width | `[0]` TX ring, `[1]` RX ring, `[12:8]` CRC bank 1 width (1–16) |
 | `E+0x1D` | Ring levels (read only) | `[7:0]` TX, `[15:8]` RX; the 4-word FIFOs are not included |
 | `E+0x1E` | CRC bank 1 polynomial | |
@@ -962,9 +997,9 @@ The following encodings are kept free on purpose, so later work does not force a
 new word format:
 
 - Row bits `[63:58]` (must be zero today).
-- Predicates `0x36`–`0x3F` (10 ids).
+- Predicates `0x37`–`0x3F` (9 ids).
 - `ACC` sub-ops 6–7 and the `ACC` `b` operand.
-- `CTL` sub-ops 3–7: candidates are 1-deep call/return, halt and FIFO routing
+- `CTL` sub-ops 4, 5 and 7: candidates are 1-deep call/return, halt and FIFO routing
   between engines.
 - Physical input select codes 24–31.
 

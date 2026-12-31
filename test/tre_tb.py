@@ -30,7 +30,7 @@ def config_words(cfg):
         cfg.out_bits | cfg.out_msb << 5 | cfg.fill << 6 | cfg.autopull << 7
         | cfg.in_bits << 8 | cfg.in_msb << 13 | cfg.autopush << 14,
         ((cfg.trap_pred or 0) | (cfg.trap_pred is not None) << 6 | cfg.trap_vec << 8),
-        ((cfg.resync_pred or 0) | (cfg.resync_pred is not None) << 6),
+        ((cfg.resync_pred or 0) | (cfg.resync_pred is not None) << 6 | cfg.watchdog << 7),
     ]
     words += [pa | pb << 6 | lut << 12 for pa, pb, lut in cfg.lut]
     for vp in cfg.vpins:
@@ -398,17 +398,16 @@ class RtlBoard(Board):
                 w = m.pop(e)
                 if w != ev["heads"][e]:
                     raise AssertionError(f"t={self.t}: engine {e} pop RTL={ev['heads'][e]:#06x} model={w}")
-            fclr = ev["fclr"] >> (7 * e) & 0x7F
+            fclr = ev["fclr"] >> (8 * e) & 0xFF
             if fclr:
                 m.clear_flags(e, fclr)
             if ev["reg"] & bit and ev["reg_idx"] < 6:
                 m.set_reg(e, ev["reg_idx"], ev["reg_data"])
             if ev["ctrl"]:
                 eng = m.engines[e]
+                eng.control(ev["run"] & bit, ev["restart"] & bit)
                 if ev["restart"] & bit:
-                    eng.restart()
                     m.buf.restart(e)
-                eng.enabled = bool(ev["run"] & bit)
 
     async def run(self, cycles=None, until=None, limit=2_000_000):
         if cycles is not None:
@@ -435,6 +434,7 @@ class RtlBoard(Board):
         cfg = prog.config
         await self.host_do(write_regs(ebase(e), [cfg.entry]))
         await self.host_do(write_regs(ebase(e) + 0x03, config_words(cfg)))
+        await self.host_do(write_regs(0x17 + e, [cfg.timeout]))
         for phys, (vpin, inv) in cfg.outputs.items():
             if vpin == "irq":
                 sel = 1 | int(inv) << 1 | 1 << 7

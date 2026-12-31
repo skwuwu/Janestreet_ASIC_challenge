@@ -44,7 +44,8 @@ directions.
 `ref/tre_engine_ref.v` is the single-cycle engine of commit 52033f9. Both
 engines get the same rows, pads, `SIG` level and host strobes, all free; the
 strobes of the execute stage reach the new engine one cycle later, as in
-`project.v`. The configuration is constant. Proven by k-induction (depth 4):
+`project.v`. The configuration is constant and the timeout is off, a
+feature the reference does not have. Proven by k-induction (depth 4):
 
 - The instruction address, PC, pins and run state are equal on every cycle, and
   so are all 64 predicates while a row is decided.
@@ -109,6 +110,14 @@ engine never does something its state does not allow. Proven by k-induction
   clear together.
 - **Timer.** It starts only on an executed timer row, and a stopped timer
   holds its count.
+
+- **Timeout and watchdog.** `TMO` rises only at the end of a period and falls
+  only on `KICK`. A stop happens only with `TMO` already set and the watchdog on.
+  After it the engine is not running and drives no pin, whatever the rows and
+  the host do, until a restart or a clear of its flag. That a hung program is
+  stopped in time is checked in simulation, because a period is 256 cycles or more.
+  Eight deliberate faults in this logic are each caught by the proof or by
+  `test_watchdog`.
 
 Covers reach a taken trap and a `SIG` set.
 
