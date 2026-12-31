@@ -21,4 +21,5 @@ sw-results.xml
 __pycache__/
 *.pyc
 formal/*/
+!formal/ref/
 !formal/*.sby
