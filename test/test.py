@@ -16,9 +16,9 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
                               usb_host_words, usb_pid, usb_token, ws2812_decode,
                               LinBus, LinNode, MdioPhyPeer, SdCardPeer, lin_checksum, lin_pid,
-                              SmbusHost, SmbusTargetPeer, WiredAnd, smbus_pec,
+                              UsbHostPeer, UsbMcu, USB_DEVICE_DESC, USB_NAK, SmbusHost, SmbusTargetPeer, WiredAnd, smbus_pec,
                               CanRefNode, can_safe_events, can_safe_words, modbus_crc, modbus_wave, uart_8e1)
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_read, test_sd, test_smbus
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_read, test_sd, test_smbus, test_usb_dev
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
@@ -486,6 +486,62 @@ async def test_usb(dut):
     assert peer.received == [usb_token(USB_IN, 1, 0), usb_data(USB_DATA0, [0x80, 0x06, 0x00, 0x01, 0xFF])]
     assert agent.drains[0] == [0x8080, 0x8080] + rx_words(reply, 0x8001)
 
+
+
+class UsbSpiPort:
+    """UsbMcu port through the SPI host interface."""
+
+    def __init__(self, agent):
+        self.agent, self.seen = agent, 0
+
+    def pop(self):
+        got = self.agent.drains[0]
+        if self.seen == len(got):
+            return None
+        self.seen += 1
+        return got[self.seen - 1]
+
+    def write_row(self, row, words):
+        self.agent.host.submit([0x40, row] + [x for w in words for x in (w >> 8, w & 0xFF)])
+
+    def set_address_reg(self, value):
+        self.agent.host.submit(write_regs(ebase(0) + 0x16, [value]))
+
+
+@cocotb.test(skip=GL)
+async def test_usb_device(dut):
+    """The engine answers a USB host by itself: a descriptor read, SET_ADDRESS, a corrupted
+    packet, a lost ACK, and an interrupt report. The MCU works over SPI."""
+    ud = test_usb_dev
+    b = await make_board(dut, [program("usb_dev.s")])
+    b.pulls = {"uio0": 0, "uio1": 1}
+    await b.load_all()
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    agent.feed(0, [0] * 16)
+    await b.run(until=lambda: not agent.pending, limit=50_000)
+    out = {}
+
+    def script(h):
+        yield from h.reset(6)
+        out["dev"] = yield from h.control(ud.get_desc(1, 18))
+        out["addr"] = yield from h.control(ud.set_address(0x2B))
+        yield from h.wait(60)
+        h.addr = 0x2B
+        out["conf"] = yield from h.control(ud.SET_CONFIG)
+        h.corrupt = {h.n_tx: 9}
+        out["bad"] = (yield from h.in_(1))[0]
+        h.corrupt = {h.n_tx + 1: 2}
+        out["rep"] = yield from ud.poll(h, 2)
+        out["nak"] = (yield from h.in_(1))[0]
+    mcu = b.add(UsbMcu(UsbSpiPort(agent), ud.REPORTS[1:3]))
+    host = b.add(UsbHostPeer(40, script))
+    await b.run(until=lambda: host.done, limit=600_000)
+    await b.run(200)
+    assert out == {"dev": USB_DEVICE_DESC, "addr": [], "conf": [], "bad": None, "rep": ud.REPORTS[1:3], "nak": USB_NAK}
+    assert host.errors == [] and host.log == [("repeat", 1)] and len(mcu.setups) == 3
+    assert 2 <= min(host.answers) and max(host.answers) <= 6.5
 
 
 @cocotb.test()

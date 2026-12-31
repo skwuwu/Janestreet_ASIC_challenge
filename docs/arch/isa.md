@@ -1012,6 +1012,7 @@ framing, and the host owns everything that is not time-critical.
 | JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
 | CAN node with fault confinement (`can_safe.s`) | 255 | the five error checks, error and overload frames, TEC/REC, error passive, bus-off recovery, automatic retransmission, extended frames (receive) | frame contents; sending extended frames is not supported |
 | CAN 2.0A node (`can_node.s`) | 130 | stuffing, CRC15, arbitration, ACK, bit and stuff errors | frame contents, retransmission, error counting, restart after an error |
+| Low-speed USB device (`usb_dev.s`) | 197 | address, CRC5, CRC16, ACK/NAK/STALL within the turnaround time, retransmission, bus reset, two endpoints | requests, descriptors, data toggles, preparing packets |
 | Low-speed USB link (`usb_ls.s`) | 94 | SYNC, NRZI, stuffing, EOP, CRC16 | PIDs, CRC5, transactions |
 
 Limits that follow from this split, on purpose:
@@ -1021,9 +1022,11 @@ Limits that follow from this split, on purpose:
   its own edges, which stretches the bits it sends by up to the loop delay after
   every dominant edge. ISO 11898-1 does not allow that, and other nodes tolerate it
   only within their SJW. `can_safe.s` has neither limit. Use it on a real bus.
-- **USB** handshakes must answer within the bus turnaround time (about 7.5 bit
-  times). That is too short for a round trip through the host interface, so the
-  USB program sends, receives and sniffs packets but is not a USB function.
+- **USB** handshakes must come within the bus turnaround time (6.5 bit times), too
+  short for a round trip through the host interface. `usb_dev.s` therefore decides
+  them in the engine, from packets the host has prepared; `usb_ls.s` only sends,
+  receives and sniffs. The device uses `SIG0`-`SIG2` and has no suspend or remote
+  wakeup. Pad levels and edge rates need external parts and are not verified.
 - **SMBus** measures one clock-low period (26 ms), not the cumulative stretch limits
   (tLOW:SEXT, tLOW:MEXT). The controller stays inside them if the host pushes whole
   transactions; the target if the host answers quickly. The target has one address:

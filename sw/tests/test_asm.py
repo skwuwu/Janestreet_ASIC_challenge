@@ -21,6 +21,7 @@ ROWS = {
     "swd_host.s": 48,
     "can_node.s": 130,
     "can_safe.s": 255,
+    "usb_dev.s": 197,
     "usb_ls.s": 94,
     "jtag_ctrl.s": 44,
     "ws2812_tx.s": 7,

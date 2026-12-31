@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd, test_smbus
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd, test_smbus, test_usb_dev
 from sw.tests.harness import (Board, CanRefNode, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
                               SmbusTargetPeer, lin_checksum, lin_pid, program, smbus_pec)
 
@@ -155,3 +155,23 @@ def test_smbus_target(tmp_path):
     got = i2c_bytes(["Start" if x == "Start repeat" else x for x in a])
     assert [k for _, k in got[0]] == [True] * 4 + [False]
     assert [x for x, _ in got[2]] == [ME | 1, 0x34, 0x12, pec(ME, 0x8B, ME | 1, 0x34, 0x12)]
+
+
+def test_usb_device(tmp_path):
+    """The start of an enumeration, then a request the device refuses."""
+    ud = test_usb_dev
+
+    def script(h, o):
+        yield from h.reset()
+        yield from h.control(ud.get_desc(1, 18))
+        yield from h.control(ud.get_desc(0x55, 9))
+    d = ud.Dev(script, record=True)
+    d.run()
+    pk = "usb_signalling:dp=0:dm=1:signalling=low-speed,usb_packet:signalling=low-speed"
+    a = decode(tmp_path, d.b, ["uio0", "uio1"], pk, "usb_packet")
+    assert not [x for x in a if "rror" in x or "nvalid" in x], a
+    text = " ".join(a)
+    for want in ("SETUP", "DATA0", "DATA1", "ACK", "STALL"):
+        assert want in text, want
+    r = decode(tmp_path, d.b, ["uio0", "uio1"], pk + ",usb_request", "usb_request")
+    assert any("12 01 10 01 00 00 00 08 09 12 01 00 00 01 00 00 00 01" in x.upper() for x in r), r

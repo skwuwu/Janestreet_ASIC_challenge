@@ -1559,6 +1559,295 @@ class UsbLsPeer:
         self.jitter = max(abs(x) for x in late)
 
 
+class UsbHostPeer(UsbLsPeer):
+    """USB host controller: transactions with timeouts, retries and toggles.
+
+    script(host) is a generator that uses `yield from host.control(...)` and so on.
+    corrupt: {packet number: bit}, flips a bit of a sent packet (after the PID's CRC was
+    made); deaf: numbers of transactions whose answer the host misses."""
+
+    def __init__(self, bit, script=None, addr=0):
+        super().__init__(bit, gap=2.5)
+        self.script, self.addr = script, addr
+        self.gen, self.cond, self.done = None, None, False
+        self.toggle_in = {}
+        self.answers = []               # turnaround of the device, in bits
+        self.corrupt, self.deaf = {}, set()
+        self.n_tx = self.n_txn = 0
+        self.hold = 0                   # cycles of SE0 left
+        self.log = []
+
+    def tick(self):
+        if self.hold:
+            self.hold -= 1
+            self.board.drive[self.dp] = self.board.drive[self.dm] = 0 if self.hold else None
+            self.t += 1
+            self.idle = 0
+            return
+        busy = self.rx is None
+        super().tick()
+        if busy and self.rx is not None and self.eop is not None:
+            self.answers.append((self.t - self.eop) / self.bit)
+            self.eop = None
+        if self.done or self.script is None:
+            return
+        if self.gen is None:
+            self.gen = self.script(self)
+        while self.cond is None or self.cond():
+            try:
+                self.cond = next(self.gen)
+            except StopIteration:
+                self.done = True
+                return
+
+    eop = None
+
+    def send(self, packet):
+        packet = list(packet)
+        if self.n_tx in self.corrupt:
+            b = self.corrupt[self.n_tx]
+            packet[b // 8] ^= 1 << b % 8
+        self.n_tx += 1
+        self.eop = None
+        n = len(self.sent)
+        self.queue.append(packet)
+        yield lambda: len(self.sent) > n
+        self.eop = self.t - self.bit            # SE0 -> J: the last bit of the packet
+
+    def answer(self):
+        """The device's packet, or None after 18 bit times."""
+        n, t0 = len(self.received), self.t
+        yield lambda: len(self.received) > n or self.rx is None and self.t - t0 > 18 * self.bit
+        self.n_txn += 1
+        got = self.received[-1] if len(self.received) > n else None
+        return None if self.n_txn - 1 in self.deaf else got
+
+    def wait(self, bits):
+        t0 = self.t
+        yield lambda: self.t - t0 > bits * self.bit
+
+    def reset(self, us=20):
+        self.hold = int(us * 1.5 * self.bit)
+        self.addr = 0
+        self.toggle_in.clear()
+        yield lambda: not self.hold
+        yield from self.wait(10)
+
+    def out(self, data, toggle, ep=0, setup=False):
+        """SETUP or OUT transaction; returns the handshake PID or None."""
+        yield from self.send(usb_token(USB_SETUP if setup else USB_OUT, self.addr, ep))
+        yield from self.send(usb_data(USB_DATA1 if toggle else USB_DATA0, data))
+        a = yield from self.answer()
+        return a[0] & 0xF if a else None
+
+    def in_(self, ep=0):
+        """IN transaction; returns (PID, new data or None). Repeated data is acknowledged
+        and dropped, data with a wrong CRC is not acknowledged."""
+        yield from self.send(usb_token(USB_IN, self.addr, ep))
+        a = yield from self.answer()
+        if a is None:
+            return None, None
+        pid = a[0] & 0xF
+        if pid not in (USB_DATA0, USB_DATA1):
+            return pid, None
+        if a != usb_data(pid, a[1:-2]):
+            self.errors.append(f"t={self.t}: bad data packet {a}")
+            return None, None
+        yield from self.send([usb_pid(USB_ACK)])
+        want = self.toggle_in.get(ep, 0)
+        if (pid == USB_DATA1) != want:
+            self.log.append(("repeat", ep))
+            return pid, None
+        self.toggle_in[ep] = 1 - want
+        return pid, a[1:-2]
+
+    def control(self, req, data=None, tries=200):
+        """Control transfer. data: payload of a control write. Returns the data stage of a
+        read, b"" for a write, "stall" or "fail"."""
+        for _ in range(3):
+            if (yield from self.out(req, 0, setup=True)) == USB_ACK:
+                break
+        else:
+            return "fail"
+        self.toggle_in[0] = 1
+        length = req[6] | req[7] << 8
+        got, toggle = [], 1
+        if req[0] & 0x80 and length:
+            fails = 0
+            while len(got) < length:
+                pid, d = yield from self.in_()
+                if pid == USB_STALL:
+                    return "stall"
+                fails += pid is None
+                tries -= 1
+                if fails > 3 or not tries:
+                    return "fail"
+                if d is None:
+                    yield from self.wait(20)
+                    continue
+                got += d
+                if len(d) < 8:
+                    break
+            for _ in range(20):
+                r = yield from self.out([], 1)
+                if r in (USB_ACK, USB_STALL):
+                    return got if r == USB_ACK else "stall"
+                yield from self.wait(20)
+            return "fail"
+        for i in range(0, len(data or []), 8):
+            for _ in range(20):
+                r = yield from self.out(data[i:i + 8], toggle)
+                if r in (USB_ACK, USB_STALL):
+                    break
+                yield from self.wait(20)
+            else:
+                return "fail"
+            if r == USB_STALL:
+                return "stall"
+            toggle ^= 1
+        while tries:
+            pid, d = yield from self.in_()
+            if pid == USB_STALL:
+                return "stall"
+            if d is not None:
+                return [] if d == [] else "fail"
+            tries -= 1
+            yield from self.wait(20)
+        return "fail"
+
+
+USB_STALL = 0xE
+USB_DEVICE_DESC = [18, 1, 0x10, 1, 0, 0, 0, 8, 0x09, 0x12, 0x01, 0x00, 0, 1, 0, 0, 0, 1]
+USB_REPORT_DESC = [0x05, 1, 0x09, 2, 0xA1, 1, 0x09, 1, 0xA1, 0, 0x05, 9, 0x19, 1, 0x29, 3, 0x15, 0, 0x25, 1, 0x95, 3,
+                   0x75, 1, 0x81, 2, 0x95, 1, 0x75, 5, 0x81, 3, 0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25,
+                   0x7F, 0x75, 8, 0x95, 2, 0x81, 6, 0xC0, 0xC0]        # a boot mouse, 50 bytes
+USB_CONFIG_DESC = [9, 2, 34, 0, 1, 1, 0, 0xA0, 50, 9, 4, 0, 0, 1, 3, 1, 2, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22,
+                   len(USB_REPORT_DESC), 0, 7, 5, 0x81, 3, 4, 0, 10]
+
+
+class UsbMcu:
+    """Software of the MCU behind programs/usb_dev.s: a mouse. port offers pop(),
+    write_row(row, four words) and set_address_reg(value); tick() handles one word."""
+
+    def __init__(self, port, reports=(), delay=0):
+        self.port, self.reports, self.delay = port, [list(r) for r in reports], delay
+        self.tag0, self.tag1, self.tog1 = 1, 1, 0
+        self.words, self.kind, self.buf = [], None, []
+        self.ep0 = []                   # packets left for endpoint 0
+        self.address = None
+        self.config = 0
+        self.outs, self.last_tog, self.write, self.setups = [], None, None, []
+        self.busy1 = False
+        self.pending = []
+        self.wait = 0
+        self.board = None
+
+    def mailbox(self, row, tag, pid, data=()):
+        d = list(data) + [0] * (8 - len(data))
+        w = [d[i] | d[i + 1] << 8 for i in range(0, 8, 2)]
+        self.port.write_row(row + 1, w[1:] + [0])
+        self.port.write_row(row, [tag & 0xFFFF, pid, 8 * len(data), w[0]])
+
+    def next0(self):
+        if self.ep0:
+            pid, d = self.ep0.pop(0)
+            self.mailbox(0, self.tag0, pid, d)
+
+    def next1(self):
+        if self.reports and not self.busy1 and self.config:
+            self.mailbox(2, self.tag1, 0x4B if self.tog1 else 0xC3, self.reports.pop(0))
+            self.busy1 = True
+
+    def request(self, r):
+        self.setups.append(r)
+        self.write = None
+        n, kind = r[6] | r[7] << 8, tuple(r[:2])
+        reply = None
+        if kind == (0x80, 6):
+            reply = {1: USB_DEVICE_DESC, 2: USB_CONFIG_DESC}.get(r[3])
+        elif kind == (0x81, 6) and r[3] == 0x22:
+            reply = USB_REPORT_DESC
+        elif kind == (0, 5):
+            self.address, reply = r[2], []
+        elif kind == (0, 9):
+            self.config, reply = r[2], []
+            self.tog1 = 0
+            self.busy1 = False
+        elif kind == (0x21, 9):         # SET_REPORT: a control write
+            self.write, reply = n, []
+        if reply is None:
+            self.ep0 = [(0x1E, [])]
+        elif r[0] & 0x80:
+            reply = reply[:n]
+            parts = [reply[i:i + 8] for i in range(0, len(reply), 8)]
+            if len(reply) < n and len(reply) % 8 == 0:
+                parts.append([])
+            self.ep0 = [(0xC3 if i % 2 else 0x4B, p) for i, p in enumerate(parts)]
+        else:
+            self.ep0 = [(0x4B, [])]
+        if self.write is None:
+            self.next0()
+
+    def tick(self):
+        w = self.port.pop()
+        if w is not None:
+            self.words.append(w)
+            self.pending.append(w)
+        if self.wait:
+            self.wait -= 1
+            return
+        if not self.pending:
+            return self.next1()
+        w = self.pending.pop(0)
+        if w < 0x100:
+            self.buf.append(int(f"{w:08b}"[::-1], 2))
+        elif w in (0x101, 0x102, 0x103):
+            self.kind, self.buf = w, []
+        elif w in (0x142, 0x151):
+            data, tog, kind = self.buf[:-2], int(w == 0x151), self.kind
+            self.kind, self.wait = None, self.delay
+            if kind == 0x101:
+                self.tag0 += 1
+                self.last_tog = 0
+                self.request(data)
+            elif tog != self.last_tog:
+                self.last_tog = tog
+                self.outs.append((kind - 0x102, tog, data))
+                if self.write:
+                    self.write -= len(data)
+                    if self.write <= 0:
+                        self.next0()
+        elif w == 0x105:
+            self.tag0 += 1
+            if self.address is not None:
+                self.port.set_address_reg(int(f"{self.address:08b}"[::-1], 2))
+                self.address, self.tag1 = None, 1
+            self.next0()
+        elif w == 0x106:
+            self.tag1 ^= 1
+            self.tog1 ^= 1
+            self.busy1 = False
+        elif w == 0x107:
+            self.ep0, self.address, self.config, self.busy1 = [], None, 0, False
+            self.tag1, self.kind = 1, None
+
+
+class UsbModelPort:
+    """UsbMcu port straight into the golden model."""
+
+    def __init__(self, board):
+        self.b = board
+
+    def pop(self):
+        return self.b.sys.pop(0)
+
+    def write_row(self, row, words):
+        self.b.sys.buf.write_row(row, sum(w << 16 * (3 - k) for k, w in enumerate(words)))
+
+    def set_address_reg(self, value):
+        self.b.sys.set_reg(0, 1, value)
+
+
 class HostFeeder:
     """Pushes words into an engine TX FIFO whenever there is room, after `delay` cycles."""
 
