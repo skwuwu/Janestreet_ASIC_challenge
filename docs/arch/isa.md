@@ -532,6 +532,15 @@ alternating between two edge waits needs each phase to be at least 2 cycles.
 
 ## 10. Timing budget
 
+**Two-stage engine.** The engine decides a row (predicates, next PC, pins, trap)
+in the cycle the SRAM delivers it and executes its timer, datapath, FIFO and
+`SIG` effects in the next cycle. The predicates the decide stage uses are those
+of the state being written in that cycle, so the ISA is unchanged: a row sees
+every effect of the row before it, branches cost nothing, and pins react as
+before. `formal/equiv.sby` proves this against the single-cycle engine. Outside
+the engine only two things move, both by one cycle: the `IRQ` output, and the
+state the host reads. The numbers below are from the single-cycle engine.
+
 These numbers come from the PDK liberty files for `RM_IHPSG13_1P_256x64_c2_bm_bist`
 (IHP-Open-PDK `2bbec755`). The CMOS5L SRAM library is a link to the SG13G2 one.
 
@@ -668,6 +677,9 @@ ignore writes.
 | `E+0x1D` | Ring levels (read only) | `[7:0]` TX, `[15:8]` RX; the 4-word FIFOs are not included |
 | `E+0x1E` | CRC bank 1 polynomial | |
 | `E+0x1F` | CRC bank 1 residue | |
+
+Reserved for sampling pads on both clock edges, write 0: `E+0x05` `[9]` and
+`E+0x0A`–`0x11` `[9]`. All pad sampling is in `src/tre_input.v`.
 
 `E = 0x20 + 0x20*e`. Configuration registers are meant to change only while the
 engine is stopped; `R0`–`R5` may be written at any time.

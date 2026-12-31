@@ -10,6 +10,7 @@ cd formal
 sby -f engine.sby prove cover   # about 30 s
 sby -f host.sby prove cover     # about 3 min
 sby -f buf.sby prove cover      # a few seconds
+sby -f equiv.sby prove          # about 10 s
 ```
 
 CI runs the same commands (`.github/workflows/formal.yaml`).
@@ -37,6 +38,23 @@ Proven by k-induction (depth 8):
 
 Covers reach a full FIFO and the pop of a tracked word at full depth, for both
 directions.
+
+## Two-stage engine (`equiv.sby`, `tre_equiv.v`)
+
+`ref/tre_engine_ref.v` is the single-cycle engine of commit 52033f9. Both
+engines get the same rows, pads, `SIG` level and host strobes, all free; the
+strobes of the execute stage reach the new engine one cycle later, as in
+`project.v`. The configuration is constant. Proven by k-induction (depth 4):
+
+- The instruction address, PC, pins and run state are equal on every cycle, and
+  so are all 64 predicates while a row is decided.
+- Registers, timer, shifters, CRC, flags, FIFO content and the `SIG` and `SEEK`
+  outputs equal those of the old engine one cycle earlier.
+
+Eleven deliberate faults (missing forwarding, zero tests, restart, trap,
+resync and level timing) each make the proof fail. The proof covers one engine;
+the host interface and the FIFO extension around it are covered by their own
+proofs and by the RTL lockstep.
 
 ## FIFO extension (`buf.sby`, `tre_buf_props.vh`)
 

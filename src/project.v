@@ -96,8 +96,30 @@ module tt_um_skwuwu_protocol_emu (
       .rx_head(rx_head), .rx_avail(rx_avail), .buf_levels(buf_levels), .irq(irq_q)
   );
 
+  // ------------------------------------------------------------ execute-stage strobes
+  // The execute stage of the engines runs one cycle behind the host interface's
+  // view of time, and the FIFO extension with it, so the host strobes that act
+  // on it wait one cycle. The words they carry (reg_wdata, push_data) and the
+  // buffer row address stay valid for that cycle (proven in tre_host_props.vh).
+  reg  [1:0]  x_reg_we, x_push, x_pop, x_restart;
+  reg  [2:0]  x_reg_idx;
+  reg  [13:0] x_flag_clr;
+  reg         x_bmem_we, x_bmem_re;
+  always @(posedge clk) begin
+    x_reg_idx <= reg_idx;
+    if (!rst_i) begin
+      x_reg_we <= 2'd0; x_push <= 2'd0; x_pop <= 2'd0; x_restart <= 2'd0;
+      x_flag_clr <= 14'd0; x_bmem_we <= 1'b0; x_bmem_re <= 1'b0;
+    end else begin
+      x_reg_we <= reg_we; x_push <= push; x_pop <= pop;
+      x_restart <= {2{ctrl_we}} & ctrl_restart;
+      x_flag_clr <= flag_clr; x_bmem_we <= bmem_we; x_bmem_re <= bmem_re;
+    end
+  end
+
   // ------------------------------------------------------------ engines
   reg  [3:0]  sig;
+  wire [3:0]  sig_n;
   wire [7:0]  sig_set, sig_clr;
   wire [15:0] eng_addr;
   wire [127:0] rows;
@@ -110,8 +132,8 @@ module tt_um_skwuwu_protocol_emu (
       .cfg_resync(cfg_resync[15:0]), .cfg_lut(cfg_lut[63:0]), .cfg_vpin(cfg_vpin[71:0]),
       .cfg_crc(cfg_crc[15:0]), .cfg_poly(cfg_poly[15:0]), .cfg_res(cfg_res[15:0]),
       .cfg_crcw1(cfg_crcw1[4:0]), .cfg_poly1(cfg_poly1[15:0]), .cfg_res1(cfg_res1[15:0]),
-      .pads(sync1), .sig(sig), .sig_set(sig_set[3:0]), .sig_clr(sig_clr[3:0]),
-      .h_reg_we(reg_we[0]), .h_reg_idx(reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(flag_clr[6:0]),
+      .pads(sync1), .sig_n(sig_n), .sig_set(sig_set[3:0]), .sig_clr(sig_clr[3:0]),
+      .h_reg_we(x_reg_we[0]), .h_reg_idx(x_reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(x_flag_clr[6:0]),
       .h_push(e_push[0]), .h_push_data(e_push_data[15:0]), .h_drop(e_drop[0]), .h_pop(e_pop[0]),
       .h_rx_head(e_rx_head[15:0]), .seek(seek[0]), .seek_addr(seek_addr[7:0]),
       .imem_addr(eng_addr[7:0]), .row(rows[63:0]),
@@ -126,8 +148,8 @@ module tt_um_skwuwu_protocol_emu (
       .cfg_resync(cfg_resync[31:16]), .cfg_lut(cfg_lut[127:64]), .cfg_vpin(cfg_vpin[143:72]),
       .cfg_crc(cfg_crc[31:16]), .cfg_poly(cfg_poly[31:16]), .cfg_res(cfg_res[31:16]),
       .cfg_crcw1(cfg_crcw1[9:5]), .cfg_poly1(cfg_poly1[31:16]), .cfg_res1(cfg_res1[31:16]),
-      .pads(sync1), .sig(sig), .sig_set(sig_set[7:4]), .sig_clr(sig_clr[7:4]),
-      .h_reg_we(reg_we[1]), .h_reg_idx(reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(flag_clr[13:7]),
+      .pads(sync1), .sig_n(sig_n), .sig_set(sig_set[7:4]), .sig_clr(sig_clr[7:4]),
+      .h_reg_we(x_reg_we[1]), .h_reg_idx(x_reg_idx), .h_reg_wdata(reg_wdata), .h_flag_clr(x_flag_clr[13:7]),
       .h_push(e_push[1]), .h_push_data(e_push_data[31:16]), .h_drop(e_drop[1]), .h_pop(e_pop[1]),
       .h_rx_head(e_rx_head[31:16]), .seek(seek[1]), .seek_addr(seek_addr[15:8]),
       .imem_addr(eng_addr[15:8]), .row(rows[127:64]),
@@ -137,8 +159,9 @@ module tt_um_skwuwu_protocol_emu (
 
   always @(posedge clk) begin
     if (!rst_i) sig <= 4'd0;
-    else sig <= (sig & ~(sig_clr[3:0] | sig_clr[7:4])) | sig_set[3:0] | sig_set[7:4];
+    else sig <= sig_n;
   end
+  assign sig_n = (sig & ~(sig_clr[3:0] | sig_clr[7:4])) | sig_set[3:0] | sig_set[7:4];
 
   genvar g;
 
@@ -178,11 +201,11 @@ module tt_um_skwuwu_protocol_emu (
   wire [63:0] m_din, m_dout;
   wire [3:0]  m_bm;
   tre_buf u_bufctl (
-      .clk(clk), .rst_n(rst_i), .restart({2{ctrl_we}} & ctrl_restart),
+      .clk(clk), .rst_n(rst_i), .restart(x_restart),
       .cfg_tx({cfg_buf[2], cfg_buf[0]}), .cfg_rx({cfg_buf[3], cfg_buf[1]}),
-      .bmem_we(bmem_we), .bmem_re(bmem_re), .bmem_raddr(bmem_raddr),
+      .bmem_ld(bmem_we), .bmem_we(x_bmem_we), .bmem_re(x_bmem_re), .bmem_raddr(bmem_raddr),
       .bmem_rword(bmem_rword), .bmem_rdata(bmem_rdata), .bmem_waddr(imem_waddr), .bmem_wdata(imem_wdata),
-      .h_push(push), .h_push_data(push_data), .h_pop(pop),
+      .h_push(x_push), .h_push_data(push_data), .h_pop(x_pop),
       .h_rx_head(rx_head), .h_rx_avail(rx_avail), .levels(buf_levels),
       .irq_rx(irq_rx), .irq_tx(irq_tx),
       .e_push(e_push), .e_push_data(e_push_data), .e_drop(e_drop), .e_pop(e_pop),

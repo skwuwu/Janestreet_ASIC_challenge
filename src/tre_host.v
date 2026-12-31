@@ -26,7 +26,7 @@ module tre_host (
     output reg  [63:0] imem_wdata,
 
     // Buffer memory: writes share imem_waddr/imem_wdata; bmem_re reads word
-    // bmem_rword of the row at bmem_raddr, valid on bmem_rdata in the next cycle.
+    // bmem_rword of the row at bmem_raddr, valid on bmem_rdata two cycles later.
     output reg         bmem_we,
     output wire        bmem_re,
     output wire [7:0]  bmem_raddr,
@@ -116,15 +116,17 @@ module tre_host (
   reg [7:0] cmd, addr, data_hi, ctrl_tmp, rd_lo;
   reg [2:0] ph;
   reg [55:0] row_sr;
-  reg       need_peek, pend_pop;
+  // The RX head follows a pop two cycles later (project.v), so the next peek
+  // waits one cycle (peek_wait).
+  reg       peek_wait, need_peek, pend_pop;
   // Received bytes are handled one cycle after the last SCK rise (byte_v, bq),
   // and register reads use the registered address one cycle later (rd_pend),
   // so neither the MOSI synchronizer nor the decode feeds the read mux.
   reg       byte_v, rd_pend;
   reg [7:0] bq;
-  // Buffer memory read (0x41): bm_rd issues the SRAM read, bm_sel picks the byte
+  // Buffer memory read (0x41): bm_rd asks for the SRAM read, bm_sel picks the byte
   // of the word into bm_q, bm_ld loads it into the MISO shift register.
-  reg       bm_rd, bm_sel, bm_ld;
+  reg       bm_rd, bm_wait, bm_sel, bm_ld;
   reg [7:0] bm_q;
 
   wire       rise = !csn && sck && !sck_q;
@@ -226,9 +228,9 @@ module tre_host (
       bitcnt <= 3'd0; rx_sr <= 7'd0; tx_sr <= 8'd0;
       got_cmd <= 1'b0; got_addr <= 1'b0; cmd <= 8'd0; addr <= 8'd0; ph <= 3'd0;
       data_hi <= 8'd0; ctrl_tmp <= 8'd0; rd_lo <= 8'd0; row_sr <= 56'd0;
-      need_peek <= 1'b0; pend_pop <= 1'b0; imem_err <= 1'b0;
+      peek_wait <= 1'b0; need_peek <= 1'b0; pend_pop <= 1'b0; imem_err <= 1'b0;
       byte_v <= 1'b0; rd_pend <= 1'b0; bq <= 8'd0; rd_pend2 <= 1'b0;
-      bm_rd <= 1'b0; bm_sel <= 1'b0; bm_ld <= 1'b0; bm_q <= 8'd0;
+      bm_rd <= 1'b0; bm_wait <= 1'b0; bm_sel <= 1'b0; bm_ld <= 1'b0; bm_q <= 8'd0;
       rq_g <= 16'd0; rq_e0 <= 16'd0; rq_e1 <= 16'd0; rq_c <= 2'd0;
       for (i = 0; i < 2; i = i + 1) begin
         entry[i] <= 8'd0; shiftc[i] <= 16'd0; trapc[i] <= 16'd0; resyncc[i] <= 7'd0;
@@ -243,9 +245,9 @@ module tre_host (
       if (csn) begin
         bitcnt <= 3'd0; tx_sr <= 8'd0;
         got_cmd <= 1'b0; got_addr <= 1'b0; ph <= 3'd0;
-        need_peek <= 1'b0; pend_pop <= 1'b0;
+        peek_wait <= 1'b0; need_peek <= 1'b0; pend_pop <= 1'b0;
         byte_v <= 1'b0; rd_pend <= 1'b0; rd_pend2 <= 1'b0;
-        bm_rd <= 1'b0; bm_sel <= 1'b0; bm_ld <= 1'b0;
+        bm_rd <= 1'b0; bm_wait <= 1'b0; bm_sel <= 1'b0; bm_ld <= 1'b0;
       end else begin
         byte_v <= done;
         if (done) bq <= b;
@@ -264,13 +266,15 @@ module tre_host (
           addr <= addr + 8'd1;
         end
         bm_rd  <= 1'b0;
-        bm_sel <= bm_rd;
+        bm_wait <= bm_rd;
+        bm_sel <= bm_wait;
         bm_ld  <= bm_sel;
         if (bm_sel) bm_q <= ph[0] ? bmem_rdata[7:0] : bmem_rdata[15:8];
         if (fall && bitcnt != 3'd0) tx_sr <= {tx_sr[6:0], 1'b0};
         if (bm_ld) tx_sr <= bm_q;
+        peek_wait <= 1'b0;
+        need_peek <= peek_wait;
         if (need_peek) begin
-          need_peek <= 1'b0;
           pend_pop <= rx_avail[ce];
           if (rx_avail[ce]) begin
             tx_sr <= rx_head[16*ce + 8 +: 8];
@@ -291,7 +295,7 @@ module tre_host (
             ph <= 3'd0;
             tx_sr <= 8'd0;
             if (bq[7:4] == 4'h2 && bq[1] == 1'b0) begin
-              need_peek <= 1'b1;
+              peek_wait <= 1'b1;
               ph <= 3'd1;
             end
           end else begin
@@ -348,7 +352,7 @@ module tre_host (
               end
               4'h2: begin
                 if (ph == 3'd1) begin tx_sr <= rd_lo; ph <= 3'd2; end
-                else begin need_peek <= 1'b1; ph <= 3'd1; end
+                else begin peek_wait <= 1'b1; ph <= 3'd1; end
               end
               4'h3: begin
                 if (!got_addr) begin addr <= bq; got_addr <= 1'b1; ph <= 3'd0; end

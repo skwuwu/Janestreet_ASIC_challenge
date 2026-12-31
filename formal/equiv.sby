@@ -1,0 +1,21 @@
+# The two-stage engine equals the single-cycle engine of formal/ref, with the
+# execute stage one cycle later (tre_equiv.v), for every program and input.
+[tasks]
+prove
+
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -DFORMAL_EQ tre_engine.v tre_input.v tre_engine_ref.v tre_equiv.v
+prep -flatten -top tre_equiv
+
+[files]
+../src/tre_engine.v
+../src/tre_input.v
+ref/tre_engine_ref.v
+tre_equiv.v

@@ -20,7 +20,8 @@ module tre_buf (
     input  wire [1:0]  cfg_rx,
 
     // host rows
-    input  wire        bmem_we,
+    input  wire        bmem_ld,       // takes the row into the write slot, one cycle
+    input  wire        bmem_we,       // before bmem_we writes it
     input  wire        bmem_re,
     input  wire [7:0]  bmem_raddr,
     input  wire [1:0]  bmem_rword,
@@ -67,7 +68,7 @@ module tre_buf (
   reg [15:0] hold1 [0:1];             // the host; hn = how many (0-2)
   reg [1:0]  hn    [0:1];
 
-  // host write slot: a strobe is written in the next cycle
+  // host write slot: bmem_we or an accepted push is written in the next cycle
   reg        sl_v;
   reg [7:0]  sl_addr;
   reg [63:0] sl_data;
@@ -172,7 +173,7 @@ module tre_buf (
   assign bmem_rdata = m_dout[{~r1_w, 4'd0} +: 16];
   integer j;
   always @(posedge clk) begin
-    if (bmem_we) begin
+    if (bmem_ld) begin
       sl_addr <= bmem_waddr;
       sl_data <= bmem_wdata;
       sl_bm   <= 4'b1111;

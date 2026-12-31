@@ -23,9 +23,14 @@
   // ---------------------------------------------------------------- environment
   // The host sends one strobe at a time (proven in tre_host), and strobes are
   // at least a byte apart; the row read is one cycle, away from any write.
+  // bmem_ld and the row come one cycle before bmem_we.
+  reg f_ld = 1'b0;
+  always @(posedge clk) f_ld <= rst_n && bmem_ld;
+  always @* assume (bmem_we == f_ld);
   wire f_strobe = bmem_we || bmem_re || (|h_push) || (|h_pop) || (|restart);
   always @* begin
     assume ($onehot0({bmem_we, bmem_re, |h_push, |h_pop}));
+    if (bmem_ld) assume (!f_strobe);
     assume ($onehot0(h_push) && $onehot0(h_pop));
     if (|restart) assume (!(bmem_we || bmem_re || (|h_push) || (|h_pop)));
     assume (e_tx_count[2:0] <= 3'd4 && e_tx_count[5:3] <= 3'd4);
@@ -36,6 +41,13 @@
     // the switches change only while nothing moves, followed by a restart
     if (f_past_valid && $past(rst_n)) assume ($stable(cfg_tx) && $stable(cfg_rx));
   end
+
+  // a row write puts the row taken with bmem_ld into the memory
+  reg [71:0] f_row;
+  always @(posedge clk) if (bmem_ld) f_row <= {bmem_waddr, bmem_wdata};
+  always @(posedge clk) if (f_past_valid && rst_n && $past(rst_n) && $past(bmem_we))
+    assert (m_wen && m_bm == 4'hF && {m_addr, m_din} == $past(f_row));
+  always @* if (f_past_valid && rst_n && bmem_we) assert ({sl_addr, sl_data, sl_bm} == {f_row, 4'hF});
 
   // ---------------------------------------------------------------- memory: one word
   (* anyconst *) wire [9:0] f_a;

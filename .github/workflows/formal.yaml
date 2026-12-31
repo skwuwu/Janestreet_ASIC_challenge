@@ -23,6 +23,9 @@ jobs:
       - name: FIFO extension (k-induction proof and cover)
         run: cd formal && sby -f buf.sby prove cover
 
+      - name: Two-stage engine equals the single-cycle engine (k-induction proof)
+        run: cd formal && sby -f equiv.sby prove
+
       - name: Upload formal results
         if: success() || failure()
         uses: actions/upload-artifact@v7

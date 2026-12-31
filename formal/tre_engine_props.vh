@@ -32,7 +32,7 @@
 
   always @(posedge clk) begin
     if (f_past_valid && $past(rst_n) && rst_n) begin
-      if ($past(restart)) begin
+      if ($past(restart_q)) begin
         assert (tx_n == 3'd0 && rx_n == 3'd0);
       end else begin
         if ($past(tx_flush)) assert (tx_n == 3'd0);
@@ -42,9 +42,9 @@
         assert (rx_n == $past(rx_n) + $past(rx_push) - $past(host_pop_ok));
         // flags
         if ($past((h_drop || (h_push && !host_push_ok && !tx_flush)) && !h_flag_clr[6])) assert (hfull);
-        if ($past(enabled && executed && f_op == OP_PULL && !autopull && txe && !h_flag_clr[4]))
+        if ($past(executed && f_op == OP_PULL && !autopull && txe && !h_flag_clr[4]))
           assert (txu);
-        if ($past(enabled && executed && f_op == OP_PUSH && !autopush && rxf_full && !h_flag_clr[5]))
+        if ($past(executed && f_op == OP_PUSH && !autopush && rxf_full && !h_flag_clr[5]))
           assert (rxo);
       end
     end
@@ -56,7 +56,7 @@
   reg [15:0] f_td;              // its value
   reg [2:0]  f_tp;              // words ahead of it
   always @(posedge clk) begin
-    if (!rst_n || restart || tx_flush) begin
+    if (!rst_n || restart_q || tx_flush) begin
       f_tt <= 1'b0;
     end else if (f_tt) begin
       if (tx_pop) begin
@@ -83,7 +83,7 @@
   reg [15:0] f_rd;
   reg [2:0]  f_rp;
   always @(posedge clk) begin
-    if (!rst_n || restart) begin
+    if (!rst_n || restart_q) begin
       f_rt <= 1'b0;
     end else if (f_rt) begin
       if (host_pop_ok) begin
@@ -121,10 +121,13 @@
   // model lockstep covers that), only that the engine never does what its
   // state does not allow.
 
-  wire sp_trap = enabled && !fetching && trap_armed && trap_en && P[trap_pred];
+  wire sp_trap = d_trap;
   reg sp_prev_ok = 1'b0;        // last cycle was out of reset and not a restart
   always @(posedge clk) sp_prev_ok <= rst_n && !restart;
   wire sp_live = f_past_valid && sp_prev_ok && rst_n;
+  reg sx_prev_ok = 1'b0;        // the same for the execute stage
+  always @(posedge clk) sx_prev_ok <= rst_n && !restart_q;
+  wire sx_live = f_past_valid && sx_prev_ok && rst_n;
 
   function [4:0] sp_pop16(input [15:0] v);
     integer b;
@@ -138,12 +141,11 @@
   always @* begin
     if (rst_n && f_past_valid) begin
       // only an enabled, fetched engine executes, traps or moves data
-      if (executed || sp_trap) assert (enabled && !fetching);
-      assert (!(executed && sp_trap));
-      if (!enabled) begin
-        assert (!tx_pop && !rx_push);
-        assert (imem_addr == pc);
-      end
+      if (d_exec || sp_trap) assert (enabled && !fetching);
+      assert (!(d_exec && sp_trap));
+      if (!enabled) assert (imem_addr == pc);
+      if (executed) assert (enabled_q);
+      if (!enabled_q) assert (!tx_pop && !rx_push);
       // engine FIFO traffic only from its own instructions or auto modes
       if (tx_pop) assert (autopull || (executed && f_op == OP_PULL));
       if (rx_push) assert (autopush || (executed && f_op == OP_PUSH));
@@ -161,8 +163,10 @@
     end
     if (f_past_valid && (!$past(rst_n) || $past(restart))) begin
       assert (pc == $past(cfg_entry) && fetching);
-      assert (out == 8'd0 && oe == 8'd0);
-      assert (!t_run && tc == 16'd0 && !trap_armed && !acc_on && !bank);
+      assert (out == 8'd0 && oe == 8'd0 && !trap_armed);
+    end
+    if (f_past_valid && (!$past(rst_n) || $past(restart_q))) begin
+      assert (!t_run && tc == 16'd0 && !acc_on && !bank);
       assert (flags == 4'd0 && !txu && !rxo && !hfull);
       assert (tx_n == 3'd0 && rx_n == 3'd0);
     end
@@ -176,29 +180,42 @@
       if (!$past(enabled)) begin
         assert (pc == $past(pc) && fetching == $past(fetching));
         assert (out == $past(out) && oe == $past(oe));
+        assert (trap_armed == $past(trap_armed));
+      end
+    end
+    if (sx_live) begin
+      if (!$past(enabled_q)) begin
         assert (tc == $past(tc) && t_run == $past(t_run) && psel == $past(psel));
         assert (osr == $past(osr) && oc == $past(oc) && isr == $past(isr) && ic == $past(ic));
         assert (crc == $past(crc) && acc_on == $past(acc_on) && rl == $past(rl) && rlb == $past(rlb));
-        assert (z == $past(z) && trap_armed == $past(trap_armed));
+        assert (z == $past(z));
         assert (flags == ($past(flags) & ~$past(h_flag_clr[3:0])));
         assert (txu == ($past(txu) && !$past(h_flag_clr[4])));
         assert (rxo == ($past(rxo) && !$past(h_flag_clr[5])));
       end
+    end
+    if (sp_live) begin
       // the first enabled cycle after a restart only fetches
       if ($past(enabled && fetching)) assert (!fetching && pc == $past(pc));
       // the PC moves only by an executed row or a taken trap
-      if ($past(executed))
+      if ($past(d_exec))
         assert (pc == $past(f_tgt) || pc == $past(pc) + 8'd1);
       else if ($past(sp_trap))
         assert (pc == $past(trap_vec) && !trap_armed);
       else
         assert (pc == $past(pc));
+    end
+    if (sx_live) begin
       // the CRC bank changes only on an ACC bank row, to the bank it names
       if (bank != $past(bank))
         assert ($past(executed && f_op == OP_ACC && f_a[2:1] == 2'b11) && bank == $past(f_a[0]));
+    end
+    if (sp_live) begin
       // pins change only on an executed row, at most two bits (two pin slots)
-      if (!$past(executed)) assert (out == $past(out) && oe == $past(oe));
+      if (!$past(d_exec)) assert (out == $past(out) && oe == $past(oe));
       assert (sp_pop16({out ^ $past(out), oe ^ $past(oe)}) <= 5'd2);
+    end
+    if (sx_live) begin
       // a register changes only by a host write or by an executed row that
       // names it (MOV/XOR/AND/DEC/CLR into A, or the timer capture into r5)
       for (sr = 0; sr < 6; sr = sr + 1) begin

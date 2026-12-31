@@ -19,6 +19,7 @@ project:
   source_files:
     - "project.v"
     - "tre_engine.v"
+    - "tre_input.v"
     - "tre_host.v"
     - "tre_buf.v"
     - "imem.v"

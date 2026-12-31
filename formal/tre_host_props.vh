@@ -202,3 +202,14 @@
     end
   end
   always @(posedge clk) if (f_past_valid && $past(rst_n) && rst_n) cover ($changed(entry[1]));
+
+  // ---------------------------------------------------------------- strobe data
+  // The execute stage uses a strobe one cycle late (project.v), so what a strobe
+  // carries, except the register index, must still be there one cycle later.
+  always @(posedge clk) begin
+    if (f_past_valid && $past(rst_n) && rst_n) begin
+      if ($past(|reg_we)) assert (reg_wdata == $past(reg_wdata));
+      if ($past(|push)) assert (push_data == $past(push_data));
+      if ($past(bmem_re) && !csn && !$past(csn)) assert (bmem_raddr == $past(bmem_raddr) && bmem_rword == $past(bmem_rword));
+    end
+  end

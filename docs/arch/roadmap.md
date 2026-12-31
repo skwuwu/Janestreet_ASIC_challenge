@@ -50,6 +50,10 @@ change, and the old RTL could no longer serve as a reference.
 
 ## 3. Pipelining: split decide and commit
 
+> Implemented on branch `exp/pipeline`, with one difference: the pin registers
+> stay in the decide stage, so pins do not move and the input-to-output reaction
+> stays at 3 cycles. See `isa.md` section 10 and `formal/equiv.sby`.
+
 **Current.** In cycle t, the row R(t) arrives from the macro. The engine
 evaluates the predicates on the state S(t), decides whether the row executes
 and where to go next, and computes the new state S(t+1), all in that cycle:

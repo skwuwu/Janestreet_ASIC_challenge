@@ -487,7 +487,7 @@ class System:
                     raise ValueError(f"{phys} driven by two engines")
                 self.outmap[phys] = (e, vpin, inv)
         self.host_flags = {"tx_full": 0}
-        self.irq = 0                    # registered IRQ output
+        self.irq = self.irq_next = 0    # IRQ output, two registers after its sources
 
     # ---- host interface ---------------------------------------------------
     def start(self, *idx):
@@ -606,5 +606,5 @@ class System:
                [(uo >> i) & 1 for i in range(8)]
         self.sync2 = self.sync1
         self.sync1 = pads
-        self.irq = irq
+        self.irq, self.irq_next = self.irq_next, irq
         self.cycle += 1

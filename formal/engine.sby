@@ -15,9 +15,10 @@ cover: depth 16
 smtbmc yices
 
 [script]
-read -formal -DFORMAL tre_engine.v
+read -formal -DFORMAL tre_engine.v tre_input.v
 prep -top tre_engine
 
 [files]
 ../src/tre_engine.v
+../src/tre_input.v
 tre_engine_props.vh
