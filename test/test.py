@@ -17,7 +17,7 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               usb_host_words, usb_pid, usb_token, ws2812_decode,
                               LinBus, LinNode, MdioPhyPeer, SdCardPeer, lin_checksum, lin_pid,
                               CanRefNode, can_safe_events, can_safe_words, modbus_crc, modbus_wave, uart_8e1)
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_read, test_sd
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
@@ -523,6 +523,125 @@ async def test_add(dut):
         want = [(start + n * k) & 0xFFFF for k in range(1, 10)]
         assert agent.drains[0] == want
         assert any(b.traces["uo0"]) == (0 in want)
+
+
+WIDE_LOOP = """
+.pin D0 {base} uio0
+.pin D1 3 uio1
+.pin CK 7 uo0
+.shift out={order} in={order} obits=8 ibits=8
+.wide 2
+l:      WAIT !TXE, PULL
+        WIDE on
+        D0.oe=1
+b:      D0.out=S, CK.out=1
+        CK.out=0
+        CK.out=0
+        CK.out=0
+        SHX D1 -> b if !OSRL            ; the group of D1 is the group of D0
+        WIDE off
+        WAIT !RXF, PUSH -> l
+"""
+
+
+@cocotb.test()
+async def test_wide(dut):
+    """Two-pin shifts out and back in through the pads, both bit orders."""
+    for order in ("msb", "lsb"):
+        src = WIDE_LOOP.format(base=2, order=order)
+        b = await make_board(dut, [assemble(src)])
+        await b.load_all()
+        assert words_from(await b.host_do(read_regs(ebase(0) + 0x05, 1)), 2) == [0]
+        b.record("uo0", "uio0", "uio1")
+        await b.start()
+        agent = b.add(HostAgent(b.host))
+        data = [0x1B, 0xE4, 0xA5]
+        agent.feed(0, data)
+        agent.drain(0)
+        await b.run(until=lambda: len(agent.drains[0]) == 3, limit=20_000)
+        assert agent.drains[0] == data
+        ck, d0, d1 = (b.traces[p] for p in ("uo0", "uio0", "uio1"))
+        pairs = [d1[i] << 1 | d0[i] for i in range(1, len(ck)) if ck[i] and not ck[i - 1]]
+        shifts = (6, 4, 2, 0) if order == "msb" else (0, 2, 4, 6)
+        assert pairs == [w >> s & 3 for w in data for s in shifts]
+
+
+WIDE_ALL = """
+{pins}
+.shift out={order} in={order} obits=8 ibits=8 fill={fill}
+.wide {n}
+.crc width=8 poly=0x07 src=both
+.rl src={rl} len=2
+.reg R0 0x5A
+        ACC on
+        WIDE on
+l:      WAIT !TXE, PULL
+        P{a}.oe=1
+        MOV R1, #{steps}
+b:      P{a}.out=S
+        SHX P{a}
+        DEC R1
+        -> b if !Z
+        P{a}.oe=0                       ; the other pins keep what they had
+        WIDE off
+        P{c}.oe=1, P{c}.out=A
+        P{c}.out=1 -> r if RUN
+        P{c}.out=0
+r:      MOV R2, #16
+o:      P{c}.out=S, SHO                 ; the fill bits that came in
+        DEC R2
+        -> o if !Z
+        P{c}.oe=0, WIDE on
+        WAIT !RXF, PUSH -> l
+"""
+
+
+async def wide_groups(dut, n):
+    """Both bit orders on every pin group with all eight virtual pins on pads:
+    only the group moves, and the CRC, the run length, the fill bits and the
+    data that came back are as in the golden model (lockstep)."""
+    k = 0
+    for order in ("msb", "lsb"):
+        for a in range(0, 8, n):
+            k += 1
+            src = WIDE_ALL.format(pins="\n".join(f".pin P{i} {i} uio{i}" for i in range(8)), order=order,
+                                  fill=k & 1, n=n, rl="in" if k & 2 else "out", a=a + 1, c=(a + n) % 8,
+                                  steps=8 // n)
+            b = await make_board(dut, [assemble(src)])
+            b.pulls = {f"uio{i}": 0 for i in range(8)}
+            await b.load_all()
+            await b.start()
+            agent = b.add(HostAgent(b.host))
+            agent.feed(0, [0xC9, 0x1E, 0xFF])
+            agent.drain(0)
+            await b.run(until=lambda: len(agent.drains[0]) == 3, limit=20_000)
+
+
+@cocotb.test(skip=GL)
+async def test_wide_groups2(dut):
+    await wide_groups(dut, 2)
+
+
+@cocotb.test(skip=GL)
+async def test_wide_groups4(dut):
+    await wide_groups(dut, 4)
+
+
+@cocotb.test()
+async def test_qspi(dut):
+    """Quad SPI flash read: one-pin command, four-pin address, turnaround, data."""
+    b = await make_board(dut, [program("qspi_read.s")])
+    await b.load_all()
+    assert words_from(await b.host_do(read_regs(ebase(0) + 0x05, 1)), 2) == [0x100]
+    flash = b.add(test_qspi_read.flash())
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, test_qspi_read.read(0x012345, 9) + test_qspi_read.read(0xFFFFFE, 3))
+    agent.drain(0)
+    await b.run(until=lambda: len(agent.drains[0]) == 12, limit=100_000)
+    m = flash.mem
+    assert agent.drains[0] == [m[(0x012345 + i) % len(m)] for i in range(9)] + \
+        [m[(0xFFFFFE + i) % len(m)] for i in range(3)]
 
 
 @cocotb.test()

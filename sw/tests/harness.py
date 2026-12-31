@@ -1892,3 +1892,59 @@ class SdCardPeer:
         else:
             r |= 4
         self.out = [0xFF] * self.ncr + [r] + more
+
+
+# ---------------------------------------------------------------- Quad SPI flash
+
+
+class QspiFlashPeer:
+    """Serial flash that knows one command: 0xEB, fast read quad I/O. Mode 0: it
+    samples on rising and changes its outputs 1 + `tv` cycles after falling edges.
+    Any other clock count or a short command shows up in `log`."""
+
+    IO = [f"uio{i}" for i in range(4)]
+
+    def __init__(self, mem, dummy=4, tv=0):
+        self.mem, self.dummy, self.tv = mem, dummy, tv
+        self.log = []                   # (command, address, mode, nibbles sent)
+        self.sck, self.cs = 0, 1
+        self.pending = []               # (time, nibble)
+        self.min_high = self.min_low = 1 << 30
+        self.last_edge = 0
+
+    def tick(self):
+        b = self.board
+        cs, sck = b.level["uo1"], b.level["uo0"]
+        io = sum(b.level[p] << i for i, p in enumerate(self.IO))
+        if self.cs and not cs:
+            assert not sck, "mode 0: SCK low when CS# falls"
+            self.n = self.cmd = self.am = self.sent = 0
+        elif not cs and sck != self.sck:
+            width = b.t - self.last_edge
+            if sck:
+                if self.n:
+                    self.min_low = min(self.min_low, width)
+                if self.n < 8:
+                    self.cmd = self.cmd << 1 | io & 1
+                elif self.n < 16:
+                    self.am = self.am << 4 | io
+                self.n += 1
+            else:
+                self.min_high = min(self.min_high, width)
+                if self.cmd == 0xEB and self.n >= 16 + self.dummy:
+                    k = self.sent
+                    byte = self.mem[((self.am >> 8) + k // 2) % len(self.mem)]
+                    self.pending.append((b.t + self.tv, byte >> 4 if k % 2 == 0 else byte & 15))
+                    self.sent += 1
+        elif cs and not self.cs:
+            self.log.append((self.cmd, self.am >> 8, self.am & 0xFF, self.sent))
+            self.pending = []
+            for p in self.IO:
+                b.drive.pop(p, None)
+        while self.pending and self.pending[0][0] <= b.t:
+            for i, p in enumerate(self.IO):
+                b.drive[p] = self.pending[0][1] >> i & 1
+            self.pending.pop(0)
+        if sck != self.sck:
+            self.last_edge = b.t
+        self.sck, self.cs = sck, cs

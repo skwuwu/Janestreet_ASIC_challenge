@@ -162,7 +162,7 @@
       assert (!enabled && regs == 96'd0);
     end
     if (f_past_valid && (!$past(rst_n) || $past(restart))) begin
-      assert (pc == $past(cfg_entry) && fetching);
+      assert (pc == $past(cfg_entry) && fetching && !wide);
       assert (out == 8'd0 && oe == 8'd0 && !trap_armed);
     end
     if (f_past_valid && (!$past(rst_n) || $past(restart_q))) begin
@@ -184,6 +184,7 @@
           assert (out == $past(out) && oe == $past(oe));
         end
         assert (trap_armed == $past(trap_armed));
+        assert (wide == $past(wide));
       end
     end
     if (sx_live) begin
@@ -216,10 +217,14 @@
         assert ($past(executed && f_op == OP_ACC && f_a[2:1] == 2'b11) && bank == $past(f_a[0]));
     end
     if (sp_live) begin
-      // pins change only on an executed row, at most two bits (two pin slots)
+      // pins change only on an executed row, at most two bits (two pin slots), or
+      // in wide mode one pin group and one more bit
       if ($past(halt)) assert (out == 8'd0 && oe == 8'd0);
       else if (!$past(d_exec)) assert (out == $past(out) && oe == $past(oe));
-      if (!$past(halt)) assert (sp_pop16({out ^ $past(out), oe ^ $past(oe)}) <= 5'd2);
+      if (!$past(halt)) assert (sp_pop16({out ^ $past(out), oe ^ $past(oe)})
+                                <= (!$past(wide) ? 5'd2 : lanes4 || $past(lanes4) ? 5'd5 : 5'd3));
+      if (wide != $past(wide))
+        assert ($past(d_exec && row[24:21] == OP_CTL && row[20:18] == {2'b10, !wide}));
     end
     if (sx_live) begin
       // a register changes only by a host write or by an executed row that

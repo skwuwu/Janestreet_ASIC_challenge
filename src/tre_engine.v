@@ -68,7 +68,7 @@ module tre_engine (
 `ifdef FORMAL_EQ
     , output wire [215:0] eq_state, output wire [127:0] eq_fifo, output wire [65:0] eq_decide,
       output wire [205:0] eq_cfg, output wire [55:0] eq_in,
-      output wire [2:0] eq_wd
+      output wire [4:0] eq_wd
 `endif
 );
 
@@ -86,6 +86,8 @@ module tre_engine (
   wire [5:0] resync_pred = cfg_resync[5:0];
   wire       resync_en   = cfg_resync[6];
   wire       wd_en       = cfg_resync[7];
+  wire       lanes4      = cfg_resync[8];  // pins of a wide shift: 0 = 2, 1 = 4
+  wire [4:0] lanes       = lanes4 ? 5'd4 : 5'd2;
   wire [4:0] crc_w    = cfg_crc[4:0];
   wire [1:0] crc_src  = cfg_crc[6:5];
   wire       rl_src_out = cfg_crc[7];
@@ -111,8 +113,8 @@ module tre_engine (
   // only while the engine is stopped, so the one-cycle lag is invisible, and
   // the execute paths start at these flops instead of at subtractors, mask
   // decoders and the high-fanout configuration registers.
-  reg [4:0]  out_bits_q, in_bits_q, ob_m1, ib_m1;
-  reg [15:0] m_out, m_in, ins_in;
+  reg [4:0]  out_bits_q, in_bits_q, ob_m1, ib_m1, ob_mw, ib_mw;    // bits, bits-1, bits-lanes
+  reg [15:0] m_out, m_in, ins_in, ins_w;
   // CRC parameters of both banks; `bank` selects the one in use.
   reg        bank;
   reg [4:0]  cw_m1_b [0:1];
@@ -127,6 +129,8 @@ module tre_engine (
     in_bits_q  <= in_bits;
     ob_m1  <= out_bits - 5'd1;
     ib_m1  <= in_bits - 5'd1;
+    ob_mw  <= out_bits - lanes;
+    ib_mw  <= in_bits - lanes;
     cw_m1_b[0] <= crc_w - 5'd1;
     cw_m1_b[1] <= cfg_crcw1 - 5'd1;
     m_out  <= mask16(out_bits);
@@ -134,6 +138,7 @@ module tre_engine (
     m_crc_b[0] <= mask16(crc_w);
     m_crc_b[1] <= mask16(cfg_crcw1);
     ins_in <= 16'h0001 << (in_bits - 5'd1);
+    ins_w  <= 16'h0001 << (in_bits - lanes);
     poly_b[0] <= cfg_poly & mask16(crc_w);
     poly_b[1] <= cfg_poly1 & mask16(cfg_crcw1);
     res_b[0]  <= cfg_res & mask16(crc_w);
@@ -158,6 +163,12 @@ module tre_engine (
   reg [15:0] wt_cnt;
   reg        wt_on, wt_last, wt_pz;        // cfg_tmo != 0, wt_cnt == 1, wt_pre == 0
   reg        tmo, wdf;
+  // Wide mode: shifts move `lanes` bits. It belongs to the decide stage, like the
+  // trap enable, so the next row needs no forwarding; wide_q goes with the row in
+  // the execute stage.
+  reg        wide, wide_q;
+  wire       w2 = wide_q && !lanes4;
+  wire       w4 = wide_q && lanes4;
 
   reg [15:0] txf [0:3];
   reg [15:0] rxf [0:3];
@@ -200,12 +211,12 @@ module tre_engine (
       lv,                        // 0x10 level
       sig_n,                     // 0x0C
       a_bit, z_now, (rx_nn == 3'd4), (tx_nn == 3'd0),              // 0x0B..0x08
-      (n_ic == ib_m1), (n_ic == in_bits_q), (n_oc == ob_m1), (n_oc == out_bits_q),
+      (n_ic == (wide ? ib_mw : ib_m1)), (n_ic == in_bits_q), (n_oc == (wide ? ob_mw : ob_m1)), (n_oc == out_bits_q),
       i_bit, s_bit, tick, 1'b1   // 0x03..0x00
   };
   reg  [3:0]  lut_out, lw;
   reg  [1:0]  li;
-  integer n;
+  integer n, wp;
   always @* begin
     lw = 4'd0;
     li = 2'd0;
@@ -256,7 +267,7 @@ module tre_engine (
   wire        halt   = wt_hit && tmo && wd_en && !restart_q;
 
   // ------------------------------------------------------------ next state
-  reg        n_fetching, n_trun, n_bank, n_accon, n_rlb, n_z, n_trap, n_txu, n_rxo;
+  reg        n_wide, n_fetching, n_trun, n_bank, n_accon, n_rlb, n_z, n_trap, n_txu, n_rxo;
   reg [7:0]  n_pc, n_out, n_oe;
   reg [15:0] n_tc, n_osr, n_isr, n_crc;
   reg [1:0]  n_psel;
@@ -266,11 +277,19 @@ module tre_engine (
   reg        tx_pop, rx_push, autopull, autopush, tx_flush;
   reg [15:0] rx_data, bval, res, cap, a_val;
   reg        sv, x;
+  reg [3:0]  nib;
   wire [2:0] tmr_m1 = f_tmr - 3'd1;
   // the state the execute stage starts from
   wire       osr_bit = out_msb ? osr[ob_m1[3:0]] : osr[0];
   wire       osr_empty = (oc == out_bits_q);
   wire       isr_full  = (ic == in_bits_q);
+  wire [4:0] step  = w4 ? 5'd4 : w2 ? 5'd2 : 5'd1;
+  wire [15:0] ins_x = wide_q ? ins_w : ins_in;
+  // The next `lanes` bits, for each pin of a group: MSB first, the highest pin
+  // carries the first bit; LSB first, the lowest pin does.
+  wire [15:0] osr_al = n_osr << (4'd15 - ob_m1[3:0]);
+  wire [3:0]  lane = lanes4 ? (out_msb ? osr_al[15:12] : n_osr[3:0])
+                            : {2{out_msb ? osr_al[15:14] : n_osr[1:0]}};
 
   function [15:0] load_osr_val(input [15:0] val, input [15:0] m, input f);
     load_osr_val = (val & m) | (f ? ~m : 16'h0000);
@@ -293,7 +312,7 @@ module tre_engine (
   wire d_exec = enabled && !fetching && !d_trap && (P[f_wpred] ^ f_winv);
 
   always @* begin
-    n_pc = pc; n_fetching = fetching; n_out = out; n_oe = oe; n_trap = trap_armed;
+    n_pc = pc; n_fetching = fetching; n_out = out; n_oe = oe; n_trap = trap_armed; n_wide = wide;
     sv = 1'b0;
     if (enabled && fetching) n_fetching = 1'b0;
     if (d_trap) begin
@@ -305,13 +324,20 @@ module tre_engine (
       if (f_pasrc != 3'd0) begin
         sv = pin_val(f_pasrc, f_patgt ? oe[f_papin] : out[f_papin], s_bit, a_bit);
         if (f_patgt) n_oe[f_papin] = sv; else n_out[f_papin] = sv;
+        // wide: slot A drives the whole pin group with out=S and oe=0/1
+        if (wide && (f_patgt ? (f_pasrc == 3'd1 || f_pasrc == 3'd2) : f_pasrc == 3'd4))
+          for (wp = 0; wp < 8; wp = wp + 1)
+            if (wp[2] == f_papin[2] && (lanes4 || wp[1] == f_papin[1])) begin
+              if (f_patgt) n_oe[wp] = f_pasrc[1]; else n_out[wp] = lane[wp[1:0]];
+            end
       end
       if (f_pbsrc != 3'd0) begin
         sv = pin_val(f_pbsrc, f_pbtgt ? oe[f_pbpin] : out[f_pbpin], s_bit, a_bit);
         if (f_pbtgt) n_oe[f_pbpin] = sv; else n_out[f_pbpin] = sv;
       end
-      // TRAP on/off belongs to this stage, with the trap itself
+      // TRAP on/off and WIDE on/off belong to this stage
       if (row[24:21] == OP_CTL && row[20:19] == 2'b00) n_trap = row[18];
+      if (row[24:21] == OP_CTL && row[20:19] == 2'b10) n_wide = row[18];
     end
   end
 
@@ -325,6 +351,7 @@ module tre_engine (
     end
     resync_q <= P[resync_pred];
     lv_q  <= lv;
+    wide_q <= wide;
     f_b   <= row[17:15];
     f_a   <= row[20:18];
     f_op  <= row[24:21];
@@ -342,7 +369,7 @@ module tre_engine (
     n_r = regs; n_txu = txu; n_rxo = rxo;
     tx_pop = 1'b0; rx_push = 1'b0; rx_data = 16'h0000;
     autopull = 1'b0; autopush = 1'b0; tx_flush = 1'b0; bval = 16'h0000; res = 16'h0000; cap = 16'h0000;
-    a_val = 16'h0000; x = 1'b0;
+    a_val = 16'h0000; x = 1'b0; nib = 4'd0;
     sig_set = 4'd0; sig_clr = 4'd0;
 
     if (enabled_q) begin
@@ -378,28 +405,32 @@ module tre_engine (
       // shifts
       if (executed && (f_op == OP_SHO || f_op == OP_SHX) && !autopull) begin
         if (n_oc < out_bits_q) begin
-          if (acc_on && (crc_src == 2'd2 || crc_src == 2'd1)) n_crc = crc_step(n_crc, osr_bit, cw_m1[3:0], m_crc, poly_m);
-          if (rl_src_out) begin
+          if (!wide_q && acc_on && (crc_src == 2'd2 || crc_src == 2'd1)) n_crc = crc_step(n_crc, osr_bit, cw_m1[3:0], m_crc, poly_m);
+          if (!wide_q && rl_src_out) begin
             if (!rl_equal) n_rl = osr_bit ? ((n_rl == 4'd15) ? 4'd15 : n_rl + 4'd1) : 4'd0;
             else begin
               n_rl = (osr_bit == n_rlb) ? ((n_rl == 4'd15) ? 4'd15 : n_rl + 4'd1) : 4'd1;
               n_rlb = osr_bit;
             end
           end
-          n_oc = n_oc + 5'd1;
+          n_oc = n_oc + step;
         end
-        if (out_msb) n_osr = {n_osr[14:0], fill};
-        else n_osr = {fill, n_osr[15:1]};
+        if (out_msb) n_osr = w4 ? {n_osr[11:0], {4{fill}}} : w2 ? {n_osr[13:0], {2{fill}}} : {n_osr[14:0], fill};
+        else n_osr = w4 ? {{4{fill}}, n_osr[15:4]} : w2 ? {{2{fill}}, n_osr[15:2]} : {fill, n_osr[15:1]};
       end
       if (executed && (f_op == OP_SHI || f_op == OP_SHX)) begin
         x = lv_q[f_a];
+        nib = w4 ? (f_a[2] ? lv_q[7:4] : lv_q[3:0])
+            : w2 ? {2'b00, lv_q[{f_a[2:1], 1'b1}], lv_q[{f_a[2:1], 1'b0}]} : {3'b000, x};
         if (isr_full) n_rxo = 1'b1;
         else begin
-          if (in_msb) n_isr = {n_isr[14:0], x} & m_in;
-          else n_isr = ((n_isr >> 1) | (x ? ins_in : 16'h0000)) & m_in;
-          n_ic = n_ic + 5'd1;
-          if (acc_on && (crc_src == 2'd2 || crc_src == 2'd0)) n_crc = crc_step(n_crc, x, cw_m1[3:0], m_crc, poly_m);
-          if (!rl_src_out) begin
+          if (in_msb) n_isr = ((w4 ? n_isr << 4 : w2 ? n_isr << 2 : n_isr << 1) | {12'd0, nib}) & m_in;
+          else n_isr = ((w4 ? n_isr >> 4 : w2 ? n_isr >> 2 : n_isr >> 1)
+                        | (nib[0] ? ins_x : 16'h0000) | (nib[1] ? ins_x << 1 : 16'h0000)
+                        | (nib[2] ? ins_x << 2 : 16'h0000) | (nib[3] ? ins_x << 3 : 16'h0000)) & m_in;
+          n_ic = n_ic + step;
+          if (!wide_q && acc_on && (crc_src == 2'd2 || crc_src == 2'd0)) n_crc = crc_step(n_crc, x, cw_m1[3:0], m_crc, poly_m);
+          if (!wide_q && !rl_src_out) begin
             if (!rl_equal) n_rl = x ? ((n_rl == 4'd15) ? 4'd15 : n_rl + 4'd1) : 4'd0;
             else begin
               n_rl = (x == n_rlb) ? ((n_rl == 4'd15) ? 4'd15 : n_rl + 4'd1) : 4'd1;
@@ -550,6 +581,7 @@ module tre_engine (
       out <= 8'd0;
       oe <= 8'd0;
       trap_armed <= 1'b0;
+      wide <= 1'b0;
     end else if (halt) begin
       fetching <= 1'b1;
       out <= 8'd0;
@@ -560,6 +592,7 @@ module tre_engine (
       out <= n_out;
       oe <= n_oe;
       trap_armed <= n_trap;
+      wide <= n_wide;
     end
   end
 
@@ -645,7 +678,7 @@ module tre_engine (
   assign eq_state = {regs, tc, psel, t_run, osr, oc, isr, ic, crc, acc_on, bank, rl, rlb, z,
                      flags, txu, rxo, hfull, tx_rd, tx_n, rx_rd, rx_n, seek};
   assign eq_fifo = {txf[3], txf[2], txf[1], txf[0], rxf[3], rxf[2], rxf[1], rxf[0]};
-  assign eq_wd = {tmo, wdf, wt_on};
+  assign eq_wd = {tmo, wdf, wt_on, wide, wide_q};
   assign eq_decide = {trap_armed, fetching, P};
   assign eq_cfg = {out_bits_q, in_bits_q, ob_m1, ib_m1, m_out, m_in, ins_in,
                    cw_m1_b[1], cw_m1_b[0], m_crc_b[1], m_crc_b[0], poly_b[1], poly_b[0], res_b[1], res_b[0]};

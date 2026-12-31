@@ -38,6 +38,16 @@ module tb ();
       .rst_n  (rst_n)     // not reset
   );
 
+`ifdef GL_TEST
+  // An instruction SRAM that was never read has some value on its outputs, not
+  // X. The netlist holds the state of a stopped engine for any value of them,
+  // but gate by gate an X can look as if it mattered.
+  initial begin
+    user_project.\u_imem0.i_sram .i_SRAM_1P_behavioral_bm_bist.dr_r = {$urandom, $urandom};
+    user_project.\u_imem1.i_sram .i_SRAM_1P_behavioral_bm_bist.dr_r = {$urandom, $urandom};
+  end
+`endif
+
 `ifdef GL_SHADOW
   // The routed netlist with back-annotated delays runs next to the RTL on the
   // same inputs; the testbench compares the pads of both on every cycle.

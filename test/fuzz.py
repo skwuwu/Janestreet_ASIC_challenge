@@ -70,7 +70,8 @@ def random_row(rng, n_rows, pc, live=()):
         if op == isa.OP_ACC:
             f["dp_a"], f["dp_b"] = rng.randint(0, isa.ACC_BANK1), 0
         elif op == isa.OP_CTL:          # mostly arm the trap: it gets stalled engines moving
-            f["dp_a"] = isa.CTL_TRAP_ON if rng.random() < 0.6 else rng.choice(isa.CTL_OPS)
+            r = rng.random()
+            f["dp_a"] = isa.CTL_TRAP_ON if r < 0.5 else isa.CTL_WIDE_ON if r < 0.75 else rng.choice(isa.CTL_OPS)
         elif op in (isa.OP_FLAG, isa.OP_SIG):
             f["dp_a"], f["dp_b"] = rng.randint(0, 1), rng.randint(0, 3)
         elif op == isa.OP_MATCH:
@@ -91,6 +92,9 @@ def random_config(rng, n_rows):
     c = EngineConfig()
     c.entry = rng.randrange(n_rows)
     c.out_bits, c.in_bits = rng.randint(1, 16), rng.randint(1, 16)
+    c.lanes = rng.choice([2, 4])
+    if rng.random() < 0.7:              # mostly the widths the assembler accepts
+        c.out_bits, c.in_bits = (max(1, b // c.lanes) * c.lanes for b in (c.out_bits, c.in_bits))
     c.out_msb, c.in_msb = rng.random() < 0.5, rng.random() < 0.5
     c.fill = rng.randint(0, 1)
     c.autopull, c.autopush = rng.random() < 0.5, rng.random() < 0.5

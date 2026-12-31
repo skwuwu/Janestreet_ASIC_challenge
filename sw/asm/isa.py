@@ -108,8 +108,8 @@ ACC_CLR, ACC_SET, ACC_INV, ACC_ON, ACC_OFF, ACC_SHIFT, ACC_BANK0, ACC_BANK1 = ra
 ACC_NAMES = {"clr": ACC_CLR, "set": ACC_SET, "inv": ACC_INV, "on": ACC_ON, "off": ACC_OFF, "shift": ACC_SHIFT,
              "bank0": ACC_BANK0, "bank1": ACC_BANK1}
 CTL_TRAP_OFF, CTL_TRAP_ON, CTL_STUFF, CTL_SEEK = range(4)
-CTL_KICK = 6
-CTL_OPS = (CTL_TRAP_OFF, CTL_TRAP_ON, CTL_STUFF, CTL_SEEK, CTL_KICK)
+CTL_WIDE_OFF, CTL_WIDE_ON, CTL_KICK = 4, 5, 6
+CTL_OPS = (CTL_TRAP_OFF, CTL_TRAP_ON, CTL_STUFF, CTL_SEEK, CTL_WIDE_OFF, CTL_WIDE_ON, CTL_KICK)
 
 TIMEOUT_UNIT = 256              # clock cycles per timeout count
 
@@ -161,7 +161,7 @@ def validate(word):
     if f["dp_op"] == OP_ACC and f["dp_b"]:
         raise EncodingError("ACC: b must be 0")
     if f["dp_op"] == OP_CTL and f["dp_a"] not in CTL_OPS:
-        raise EncodingError("CTL: sub-ops 4, 5 and 7 reserved")
+        raise EncodingError("CTL: sub-op 7 reserved")
     for key in ("w_pred", "br_pred"):
         if f[key] > P_LAST_DEFINED:
             raise EncodingError(f"{key}: predicate 0x{f[key]:02x} reserved")

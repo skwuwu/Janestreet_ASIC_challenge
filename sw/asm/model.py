@@ -48,6 +48,7 @@ class Engine:
         self.oe = [0] * isa.NUM_VPINS
         self.flags = [0] * 4
         self.trap_armed = False
+        self.wide = False               # shifts move cfg.lanes bits
         self.txf = deque()
         self.rxf = deque()
         self.hw_flags = {"tx_underflow": 0, "rx_overflow": 0}
@@ -122,10 +123,11 @@ class Engine:
     def make_pred(self, lv, sig):
         c = self.cfg
         tick = self.t_run and self.tc == 0
+        n = c.lanes if self.wide else 1
         base = [
             1, int(tick), self.s_bit(), self.i_bit(),
-            int(self.oc == c.out_bits), int(self.oc == c.out_bits - 1),
-            int(self.ic == c.in_bits), int(self.ic == c.in_bits - 1),
+            int(self.oc == c.out_bits), int(self.oc == (c.out_bits - n) & 31),
+            int(self.ic == c.in_bits), int(self.ic == (c.in_bits - n) & 31),
             int(not self.txf), int(len(self.rxf) >= isa.FIFO_DEPTH),
             self.z, self.a_bit(),
             (sig >> 0) & 1, (sig >> 1) & 1, (sig >> 2) & 1, (sig >> 3) & 1,
@@ -196,6 +198,9 @@ class Engine:
         self.out_pre = list(self.out)
         self.oe_pre = list(self.oe)
         P, tick = self.make_pred(lv, sig)
+        wide, n = self.wide, c.lanes if self.wide else 1
+        # the next n bits, bit i for pin i of the group
+        lanes = ((self.osr << (16 - c.out_bits)) & 0xFFFF) >> (16 - n) if c.out_msb else self.osr & _mask(n)
         s_pre, a_pre = self.s_bit(), self.a_bit()
         r_pre = list(self.r)
         osre_pre = self.oc == c.out_bits
@@ -243,6 +248,10 @@ class Engine:
                 cur = (self.out_pre if tgt == isa.TGT_OUT else self.oe_pre)[pin]
                 lat[pin] = {isa.SRC_0: 0, isa.SRC_1: 1, isa.SRC_TOGGLE: cur ^ 1, isa.SRC_S: s_pre,
                             isa.SRC_NS: s_pre ^ 1, isa.SRC_A: a_pre, isa.SRC_NA: a_pre ^ 1}[src]
+                if wide and slot == "pa" and (src == isa.SRC_S if tgt == isa.TGT_OUT
+                                              else src in (isa.SRC_0, isa.SRC_1)):
+                    for i in range(n):
+                        lat[pin // n * n + i] = lanes >> i & 1 if tgt == isa.TGT_OUT else int(src == isa.SRC_1)
 
         # timer
         tmr = f["tmr"] if executed else isa.TMR_NONE
@@ -272,25 +281,29 @@ class Engine:
         bval = f["imm"] if executed and f["is"] else self._reg(b)
         if op in (isa.OP_SHO, isa.OP_SHX) and not autopull:
             if self.oc < c.out_bits:
-                self._crc_feed(s_pre, "out")
-                self._rl_feed(s_pre, "out")
-                self.oc += 1
+                if not wide:            # a wide shift feeds neither CRC nor run length
+                    self._crc_feed(s_pre, "out")
+                    self._rl_feed(s_pre, "out")
+                self.oc = (self.oc + n) & 31
+            fill = _mask(n) * c.fill
             if c.out_msb:
-                self.osr = ((self.osr << 1) | c.fill) & 0xFFFF
+                self.osr = ((self.osr << n) | fill) & 0xFFFF
             else:
-                self.osr = (self.osr >> 1) | (c.fill << 15)
+                self.osr = (self.osr >> n) | (fill << (16 - n))
         if op in (isa.OP_SHI, isa.OP_SHX):
-            x = lv[a]
+            x = sum(lv[a // n * n + i] << i for i in range(n))
             if isrf_pre:
                 self.hw_flags["rx_overflow"] = 1
             else:
                 if c.in_msb:
-                    self.isr = ((self.isr << 1) | x) & _mask(c.in_bits)
+                    self.isr = ((self.isr << n) | x) & _mask(c.in_bits)
                 else:
-                    self.isr = ((self.isr >> 1) | (x << (c.in_bits - 1))) & _mask(c.in_bits)
-                self.ic += 1
-                self._crc_feed(x, "in")
-                self._rl_feed(x, "in")
+                    top = x << (c.in_bits - n) if c.in_bits >= n else 0
+                    self.isr = ((self.isr >> n) | top) & _mask(c.in_bits)
+                self.ic = (self.ic + n) & 31
+                if not wide:
+                    self._crc_feed(x, "in")
+                    self._rl_feed(x, "in")
         if op == isa.OP_PULL and not autopull:
             if tx_empty_pre:
                 self.hw_flags["tx_underflow"] = 1
@@ -302,7 +315,7 @@ class Engine:
             if rx_full_pre:
                 self.hw_flags["rx_overflow"] = 1
             else:
-                word = self.isr if c.in_msb else self.isr >> (c.in_bits - self.ic)
+                word = self.isr if c.in_msb else self.isr >> ((c.in_bits - self.ic) & 31)
                 self.rxf.append(word)
             self.isr, self.ic = 0, 0
         if autopush:
@@ -355,6 +368,8 @@ class Engine:
                 self.trap_armed = True
             elif a == isa.CTL_TRAP_OFF:
                 self.trap_armed = False
+            elif a in (isa.CTL_WIDE_OFF, isa.CTL_WIDE_ON):
+                self.wide = a == isa.CTL_WIDE_ON
             elif a == isa.CTL_STUFF:
                 if c.rl_mode == "ones":
                     self.rl = 0

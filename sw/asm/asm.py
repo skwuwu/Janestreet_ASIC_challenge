@@ -29,6 +29,9 @@ Directives (engine configuration, one per line):
                              TMO becomes true CYCLES clock cycles (rounded up to a multiple of
                              256) after a restart or the last KICK; with watchdog, a second
                              period without KICK stops the engine and releases its pins
+    .wide 2|4                pins of a wide shift. Between WIDE on and WIDE off, SHO/SHI/SHX move that
+                             many bits, and the first pin action of a row acts on the whole pin group
+                             if it is out=S or oe=0/1. A group starts at a vpin that is a multiple of it
     .entry LABEL
 """
 
@@ -85,6 +88,7 @@ class EngineConfig:
     irq_mask: int = 0                            # flags [6:0], RX not empty [7], TX not full [8], watchdog [9]
     timeout: int = 0                             # units of 256 cycles, 0 = off
     watchdog: bool = False
+    lanes: int = 2                               # pins of a wide shift, 2 or 4
     buf_tx: bool = False                         # TX / RX FIFO extension
     buf_rx: bool = False
     regs: list = field(default_factory=lambda: [0] * isa.NUM_REGS)
@@ -145,6 +149,7 @@ class _Assembler:
         self.rows = []  # (line, label, text)
         self.labels = {}
         self.pending_trap = None
+        self.wide_set = False
         self.pending_entry = None
 
     # ---- conditions -------------------------------------------------------
@@ -329,6 +334,10 @@ class _Assembler:
             cfg.timeout = -(-cycles // isa.TIMEOUT_UNIT)
             if not 1 <= cfg.timeout <= 0xFFFF:
                 raise AsmError(".timeout: 1 to 16776960 cycles", line)
+        elif d == ".wide":
+            if args not in (["2"], ["4"]):
+                raise AsmError(".wide 2|4", line)
+            cfg.lanes, self.wide_set = int(args[0]), True
         elif d == ".entry":
             self.pending_entry = (args[0], line)
         else:
@@ -434,6 +443,14 @@ class _Assembler:
             need(0)
             f["dp_op"] = isa.OP_CTL
             f["dp_a"] = isa.CTL_STUFF
+        elif mn == "WIDE":
+            need(1)
+            if ops[0] not in ("on", "off"):
+                raise AsmError("WIDE on|off", line)
+            if not self.wide_set:
+                raise AsmError("WIDE needs a .wide directive before it", line)
+            f["dp_op"] = isa.OP_CTL
+            f["dp_a"] = isa.CTL_WIDE_ON if ops[0] == "on" else isa.CTL_WIDE_OFF
         elif mn == "KICK":
             need(0)
             f["dp_op"] = isa.OP_CTL
@@ -498,7 +515,7 @@ class _Assembler:
                 continue
             if have["dp"] and item.split()[0].upper() in (
                     "SHO", "SHI", "SHX", "PULL", "PUSH", "MOV", "XOR", "AND", "DEC", "ADD", "MATCH", "CLR",
-                    "ACC", "FLAG", "SIG", "TRAP", "STUFF", "SEEK", "KICK"):
+                    "ACC", "FLAG", "SIG", "TRAP", "STUFF", "SEEK", "KICK", "WIDE"):
                 raise AsmError("two datapath ops", line)
             if self.dp(item, f, line):
                 have["dp"] = True
@@ -549,6 +566,8 @@ class _Assembler:
                 words.append(isa.encode(**f))
             except isa.EncodingError as e:
                 raise AsmError(str(e), lineno) from None
+        if self.wide_set and (self.cfg.out_bits % self.cfg.lanes or self.cfg.in_bits % self.cfg.lanes):
+            raise AsmError(f".wide {self.cfg.lanes}: obits and ibits must be multiples of {self.cfg.lanes}")
         if self.pending_trap:
             label, line = self.pending_trap
             if label not in self.labels:

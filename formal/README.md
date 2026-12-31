@@ -45,7 +45,7 @@ directions.
 engines get the same rows, pads, `SIG` level and host strobes, all free; the
 strobes of the execute stage reach the new engine one cycle later, as in
 `project.v`. The configuration is constant, the timeout is off and no
-row is an `ADD`, two features the reference does not have. Proven by k-induction (depth 4):
+row is an `ADD` or `WIDE on`, features the reference does not have. Proven by k-induction (depth 4):
 
 - The instruction address, PC, pins and run state are equal on every cycle, and
   so are all 64 predicates while a row is decided.
@@ -99,7 +99,9 @@ engine never does something its state does not allow. Proven by k-induction
   - The first enabled cycle after a restart only fetches.
   - The PC moves only to the branch target or PC+1 of an executed row, or to
     the trap vector of a taken trap, which disarms the trap. Otherwise it holds.
-- **Pins** change only on an executed row, at most two bits per cycle (the two
+- **Wide mode** changes only on a `WIDE` row, and a restart clears it. In it a row
+  may change one pin group and one more bit.
+- **Pins** otherwise change only on an executed row, at most two bits per cycle (the two
   pin slots).
 - **Registers.** R0–R5 change only by a host write to that register, by an
   executed `MOV`/`XOR`/`AND`/`DEC`/`ADD`/`CLR` that names it, or by the timer capture

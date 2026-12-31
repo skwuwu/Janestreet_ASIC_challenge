@@ -232,9 +232,9 @@ decision and the next-address mux (section 10).
 | `0x02` | `S` | Next bit `OSR` would shift out |
 | `0x03` | `I` | Last bit shifted into `ISR` |
 | `0x04` | `OSRE` | OSR empty (`oc == out_bits`) |
-| `0x05` | `OSRL` | OSR on its last bit (`oc == out_bits-1`) |
+| `0x05` | `OSRL` | OSR on its last bit (`oc == out_bits-1`); in wide mode on its last group (section 8.4) |
 | `0x06` | `ISRF` | ISR full (`ic == in_bits`) |
-| `0x07` | `ISRL` | ISR one bit from full (`ic == in_bits-1`) |
+| `0x07` | `ISRL` | ISR one bit from full (`ic == in_bits-1`); in wide mode one group |
 | `0x08` | `TXE` | TX FIFO (host to engine) empty |
 | `0x09` | `RXF` | RX FIFO (engine to host) full |
 | `0x0A` | `Z` | ALU zero flag |
@@ -342,7 +342,7 @@ must be 0.
 | C | `ACC a` | `CRC` control, see below; `b` must be 0 |
 | D | `FLAG a, b` | `a`: 0 clear, 1 set host flag `F[b]` |
 | E | `SIG a, b` | `a`: 0 clear, 1 set global `SIG[b]` (set wins over clear) |
-| F | `CTL a, b` | `a`: 0 `TRAP off`, 1 `TRAP on`, 2 `STUFF`, 3 `SEEK b` (section 8.2), 6 `KICK` (section 8.3); 4, 5 and 7 reserved |
+| F | `CTL a, b` | `a`: 0 `TRAP off`, 1 `TRAP on`, 2 `STUFF`, 3 `SEEK b` (section 8.2), 4 `WIDE off`, 5 `WIDE on` (section 8.4), 6 `KICK` (section 8.3); 7 reserved |
 
 `ACC a` sub-ops: 0 `CRC <- 0`; 1 `CRC <-` all ones (common CRC preset); 2 invert
 all `w` bits; 3 accumulate on; 4 accumulate off; 5 `CRC <- CRC << 1` without
@@ -531,6 +531,38 @@ timeout off the engine equals the one before this feature (`formal/equiv.sby`).
 The watchdog catches firmware that hangs or loops without `KICK`. It does not
 catch firmware that keeps kicking while it does the wrong thing.
 
+### 8.4 Wide shifts
+
+One row can move 2 or 4 bits through as many pins, for dual and quad SPI and
+narrow parallel buses. `E+0x05[8]` sets the number of lanes `N` (`.wide 2|4`).
+`WIDE on` and `WIDE off` (`CTL` 5 and 4) switch the mode from the next row on, so
+one program can send a command on one pin and data on four. A restart switches it
+off. While it is on:
+
+| Item | Meaning |
+|---|---|
+| `SHO` | Shifts the OSR by `N` bits, `oc += N` |
+| `SHI p` | Shifts the levels of the pin group of `p` into the ISR, `ic += N` |
+| `SHX p` | Both |
+| `P.out=S` in the first pin slot | Puts the next `N` bits on the pin group of `P` |
+| `P.oe=0`, `P.oe=1` in the first pin slot | Switches the whole group |
+| `OSRL`, `ISRL` | `oc == out_bits-N`, `ic == in_bits-N` |
+
+- A pin group is `N` virtual pins that start at a multiple of `N`; the low bits of
+  the pin number are ignored. Any pads can be behind them.
+- MSB first, the highest pin of the group carries the first bit (IO3 is bit 7, as
+  in quad SPI). LSB first, the lowest pin does.
+- The second pin slot, and every other source in the first, still act on one pin.
+  In assembler the first pin action of a row takes the first slot. `S` and `I`
+  stay single bits: the first to go out and the last that came in.
+- `out_bits` and `in_bits` must be multiples of `N`, and the mode should change
+  only on a word boundary: the counters are compared for equality.
+- Wide shifts feed neither the CRC nor the run-length counter. Four chained CRC
+  steps do not fit the clock period.
+
+With the mode off the engine equals the one before this feature
+(`formal/equiv.sby`). Example: `programs/qspi_read.s`.
+
 ## 9. IO conditioning and derived limits
 
 The input path for each physical pin is a 2-FF synchronizer. Each engine then
@@ -703,7 +735,7 @@ ignore writes.
 | `E+0x02` | Flags, write 1 to clear | `[3:0]` `F0`–`F3`, `[4]` TX underflow, `[5]` RX overflow, `[6]` host push to a full TX FIFO, `[7]` stopped by the watchdog |
 | `E+0x03` | Shift config | `[4:0]` out bits, `[5]` OSR MSB first, `[6]` fill, `[7]` autopull, `[12:8]` in bits, `[13]` ISR MSB first, `[14]` autopush |
 | `E+0x04` | Trap | `[5:0]` predicate, `[6]` enable, `[15:8]` vector row |
-| `E+0x05` | Resync, watchdog | `[5:0]` resync predicate, `[6]` resync enable, `[7]` watchdog enable |
+| `E+0x05` | Resync, watchdog, lanes | `[5:0]` resync predicate, `[6]` resync enable, `[7]` watchdog enable, `[8]` lanes of a wide shift (0: 2, 1: 4) |
 | `E+0x06`–`0x09` | Condition LUTs `C0`–`C3` | `[5:0]` predicate A, `[11:6]` predicate B, `[15:12]` truth table |
 | `E+0x0A`–`0x11` | Virtual pins 0–7 | `[4:0]` physical select, `[5]` invert, `[7:6]` filter (0, 2, 4, 8 cycles), `[8]` enable |
 | `E+0x12` | CRC / run-length config | `[4:0]` CRC width (1–16), `[6:5]` CRC source (0 in, 1 out, 2 both), `[7]` run-length stream (0 in, 1 out), `[8]` run-length mode (0 ones, 1 equal bits), `[12:9]` run-length threshold (1–8) |
@@ -1001,8 +1033,8 @@ new word format:
 - Row bits `[63:58]` (must be zero today).
 - Predicates `0x37`–`0x3F` (9 ids).
 - `ACC` sub-ops 6–7 and the `ACC` `b` operand.
-- `CTL` sub-ops 4, 5 and 7: candidates are 1-deep call/return, halt and FIFO routing
-  between engines.
+- `CTL` sub-op 7: candidates are 1-deep call/return, halt and FIFO routing between
+  engines.
 - Physical input select codes 24–31.
 
 All four stretch primitives are encoded in v0.2, so they do not consume this

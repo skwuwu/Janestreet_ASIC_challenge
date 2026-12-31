@@ -30,7 +30,7 @@ ROWS = {
     "lin_resp.s": 67,
     "dmx512_tx.s": 14,
     "modbus_rtu.s": 79,
-    "sd_spi.s": 139,
+    "qspi_read.s": 26, "sd_spi.s": 139,
 }
 
 

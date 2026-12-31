@@ -30,7 +30,8 @@ def config_words(cfg):
         cfg.out_bits | cfg.out_msb << 5 | cfg.fill << 6 | cfg.autopull << 7
         | cfg.in_bits << 8 | cfg.in_msb << 13 | cfg.autopush << 14,
         ((cfg.trap_pred or 0) | (cfg.trap_pred is not None) << 6 | cfg.trap_vec << 8),
-        ((cfg.resync_pred or 0) | (cfg.resync_pred is not None) << 6 | cfg.watchdog << 7),
+        ((cfg.resync_pred or 0) | (cfg.resync_pred is not None) << 6 | cfg.watchdog << 7
+         | (cfg.lanes == 4) << 8),
     ]
     words += [pa | pb << 6 | lut << 12 for pa, pb, lut in cfg.lut]
     for vp in cfg.vpins:
