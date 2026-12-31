@@ -69,6 +69,9 @@ module tre_equiv (
       .h_rx_head(b_head), .seek(b_seek), .seek_addr(b_sa), .imem_addr(b_ia), .enabled(b_en), .pc(b_pc),
       .out(b_out), .oe(b_oe), .eq_state(b_st), .eq_fifo(b_f), .eq_decide(b_d), .eq_cfg(b_c), .eq_in(b_i));
 
+  // DEC with an immediate is ADD, which the reference does not have.
+  always @* if (row[24:21] == 4'd9) assume (!row[57]);
+
   // two reset cycles, as the chip's reset synchronizer guarantees at power-up
   reg [1:0] f_n = 2'd0;
   always @(posedge clk) if (!f_n[1]) f_n <= f_n + 2'd1;

@@ -239,6 +239,8 @@ module tre_engine (
   reg [3:0]  f_op;
   reg [7:0]  f_imm;
   reg        f_is;
+  reg [8:0]  f_neg;               // what DEC/ADD subtracts: 1, or minus the immediate
+  wire [15:0] neg16 = {{7{f_neg[8]}}, f_neg};
 
   localparam OP_SHO = 4'd1, OP_SHI = 4'd2, OP_SHX = 4'd3, OP_PULL = 4'd4, OP_PUSH = 4'd5,
              OP_MOV = 4'd6, OP_XOR = 4'd7, OP_AND = 4'd8, OP_DEC = 4'd9, OP_MATCH = 4'd10,
@@ -329,6 +331,7 @@ module tre_engine (
     f_tmr <= row[27:25];
     f_imm <= row[56:49];
     f_is  <= row[57];
+    f_neg <= row[57] ? 9'd0 - {row[56], row[56:49]} : 9'd1;
   end
 
   // ------------------------------------------------------------ execute stage
@@ -449,7 +452,7 @@ module tre_engine (
           OP_XOR, OP_AND, OP_DEC: begin
             if (f_op == OP_XOR) res = a_val ^ bval;
             else if (f_op == OP_AND) res = a_val & bval;
-            else res = a_val - 16'd1;
+            else res = a_val - neg16;
             if (f_a < 3'd6) n_r[16*f_a +: 16] = res;
             else if (f_a == 3'd6) n_isr = res;
             else n_osr = res;
@@ -506,7 +509,7 @@ module tre_engine (
         case (f_op)
           OP_XOR:   z_now = (a_val == bval);
           OP_AND:   z_now = ((a_val & bval) == 16'h0000);
-          OP_DEC:   z_now = (a_val == 16'h0001);
+          OP_DEC:   z_now = (a_val == neg16);
           OP_MATCH: z_now = n_z;
           default: ;
         endcase

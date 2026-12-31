@@ -494,6 +494,37 @@ async def test_watchdog(dut):
     assert st[0] & 0x4000 and st[0] & 0xFF == pc and not oe()
 
 
+ADD_SWEEP = """
+.pin Z0 0 uo0
+.shift ibits=16
+.reg R0 {start}
+.reg R1 9
+l:      ADD R0, #{n}
+        MOV ISR, R0 -> n if !Z          ; Z of the row before
+z:      Z0.out=1
+n:      WAIT !RXF, PUSH
+        DEC R1
+        -> l if !Z
+        WAIT FALSE
+"""
+
+
+@cocotb.test()
+async def test_add(dut):
+    """ADD with signed immediates across zero and the sign bit, sums and Z."""
+    for start, n in ((0xFFF0, 8), (300, -100), (0x7FC0, 127), (512, -128), (5, 0)):
+        b = await make_board(dut, [assemble(ADD_SWEEP.format(start=start, n=n))])
+        await b.load_all()
+        b.record("uo0")
+        await b.start()
+        agent = b.add(HostAgent(b.host))
+        agent.drain(0)
+        await b.run(until=lambda: len(agent.drains[0]) == 9, limit=20_000)
+        want = [(start + n * k) & 0xFFFF for k in range(1, 10)]
+        assert agent.drains[0] == want
+        assert any(b.traces["uo0"]) == (0 in want)
+
+
 @cocotb.test()
 async def test_buffer_memory(dut):
     """Host writes and reads of the buffer memory while engine 0 transmits:

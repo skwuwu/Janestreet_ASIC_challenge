@@ -44,8 +44,8 @@ directions.
 `ref/tre_engine_ref.v` is the single-cycle engine of commit 52033f9. Both
 engines get the same rows, pads, `SIG` level and host strobes, all free; the
 strobes of the execute stage reach the new engine one cycle later, as in
-`project.v`. The configuration is constant and the timeout is off, a
-feature the reference does not have. Proven by k-induction (depth 4):
+`project.v`. The configuration is constant, the timeout is off and no
+row is an `ADD`, two features the reference does not have. Proven by k-induction (depth 4):
 
 - The instruction address, PC, pins and run state are equal on every cycle, and
   so are all 64 predicates while a row is decided.
@@ -102,7 +102,7 @@ engine never does something its state does not allow. Proven by k-induction
 - **Pins** change only on an executed row, at most two bits per cycle (the two
   pin slots).
 - **Registers.** R0–R5 change only by a host write to that register, by an
-  executed `MOV`/`XOR`/`AND`/`DEC`/`CLR` that names it, or by the timer capture
+  executed `MOV`/`XOR`/`AND`/`DEC`/`ADD`/`CLR` that names it, or by the timer capture
   into R5.
 - **FIFO traffic** comes only from the engine's `PULL`/`PUSH` rows or from
   autopull and autopush.

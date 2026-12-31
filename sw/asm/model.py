@@ -315,7 +315,8 @@ class Engine:
             self._write_reg(a, res, reset_count=False)
             self.z = int((res & isa.WORD_MASK) == 0)
         elif op == isa.OP_DEC:
-            res = (self._reg(a) - 1) & isa.WORD_MASK
+            step = (f["imm"] ^ 0x80) - 0x80 if f["is"] else -1      # ADD: signed immediate
+            res = (self._reg(a) + step) & isa.WORD_MASK
             self._write_reg(a, res, reset_count=False)
             self.z = int(res == 0)
         elif op == isa.OP_MATCH:

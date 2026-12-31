@@ -342,7 +342,7 @@ class _Assembler:
         while i < len(raw):
             item = raw[i]
             head = item.split()[0].upper() if item else ""
-            if head in _DP_TWO_OPERANDS and len(item.split()) == 2 and i + 1 < len(raw):
+            if (head in _DP_TWO_OPERANDS or head == "ADD") and len(item.split()) == 2 and i + 1 < len(raw):
                 item = f"{item}, {raw[i + 1]}"
                 i += 1
             if item:
@@ -399,6 +399,16 @@ class _Assembler:
             need(1)
             f["dp_op"] = isa.OP_DEC if mn == "DEC" else isa.OP_CLR
             f["dp_a"] = self.operand(ops[0], line)[1]
+        elif mn == "ADD":
+            need(2)
+            f["dp_op"] = isa.OP_DEC
+            f["dp_a"] = self.operand(ops[0], line)[1]
+            if not ops[1].startswith("#"):
+                raise AsmError("ADD Rn, #-128..127", line)
+            v = _eval(ops[1][1:], self.consts, line)
+            if not -128 <= v <= 127:
+                raise AsmError("ADD Rn, #-128..127", line)
+            f["is"], f["imm"] = 1, v & 0xFF
         elif mn == "ACC":
             need(1)
             sub = ops[0]
@@ -487,7 +497,7 @@ class _Assembler:
                 have["tmr"] = True
                 continue
             if have["dp"] and item.split()[0].upper() in (
-                    "SHO", "SHI", "SHX", "PULL", "PUSH", "MOV", "XOR", "AND", "DEC", "MATCH", "CLR",
+                    "SHO", "SHI", "SHX", "PULL", "PUSH", "MOV", "XOR", "AND", "DEC", "ADD", "MATCH", "CLR",
                     "ACC", "FLAG", "SIG", "TRAP", "STUFF", "SEEK", "KICK"):
                 raise AsmError("two datapath ops", line)
             if self.dp(item, f, line):

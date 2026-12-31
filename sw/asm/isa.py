@@ -102,7 +102,7 @@ CAPTURE_REG = 5
 # Datapath ops
 (OP_NOP, OP_SHO, OP_SHI, OP_SHX, OP_PULL, OP_PUSH, OP_MOV, OP_XOR,
  OP_AND, OP_DEC, OP_MATCH, OP_CLR, OP_ACC, OP_FLAG, OP_SIG, OP_CTL) = range(16)
-IMM_OPS = {OP_MOV, OP_XOR, OP_AND, OP_MATCH}
+IMM_OPS = {OP_MOV, OP_XOR, OP_AND, OP_DEC, OP_MATCH}     # DEC with IS=1 is ADD, signed
 
 ACC_CLR, ACC_SET, ACC_INV, ACC_ON, ACC_OFF, ACC_SHIFT, ACC_BANK0, ACC_BANK1 = range(8)
 ACC_NAMES = {"clr": ACC_CLR, "set": ACC_SET, "inv": ACC_INV, "on": ACC_ON, "off": ACC_OFF, "shift": ACC_SHIFT,
@@ -157,7 +157,7 @@ def validate(word):
     if not f["is"] and f["imm"]:
         raise EncodingError("IMM8 must be zero when IS=0")
     if f["is"] and f["dp_op"] not in IMM_OPS and not (f["dp_op"] == OP_CTL and f["dp_a"] == CTL_SEEK):
-        raise EncodingError("IS is allowed only with MOV, XOR, AND, MATCH, SEEK")
+        raise EncodingError("IS is allowed only with MOV, XOR, AND, ADD, MATCH, SEEK")
     if f["dp_op"] == OP_ACC and f["dp_b"]:
         raise EncodingError("ACC: b must be 0")
     if f["dp_op"] == OP_CTL and f["dp_a"] not in CTL_OPS:

@@ -321,7 +321,8 @@ filters. Programs handle it in one of two ways:
 
 `a` and `b` index registers: 0–5 = `R0`–`R5`, 6 = `ISR`, 7 = `OSR`. With `IS=1`,
 operand `b` is the zero-extended `IMM8`. This is allowed only for `MOV`, `XOR`,
-`AND`, `MATCH` and `SEEK`; elsewhere `IS` must be 0.
+`AND`, `MATCH` and `SEEK`, and for `ADD`, which sign-extends it; elsewhere `IS`
+must be 0.
 
 | Op | Syntax | Effect |
 |---|---|---|
@@ -335,6 +336,7 @@ operand `b` is the zero-extended `IMM8`. This is allowed only for `MOV`, `XOR`,
 | 7 | `XOR a, b` | `reg[a] ^= b`, sets `Z` |
 | 8 | `AND a, b` | `reg[a] &= b`, sets `Z` |
 | 9 | `DEC a` | `reg[a] -= 1`, sets `Z` |
+| 9, `IS=1` | `ADD a, #n` | `reg[a] += n`, `n` signed, -128 to 127; sets `Z`. `ADD a, #0` only tests for zero |
 | A | `MATCH a, b` | `Z <- ((ISR ^ R[a]) & b) == 0` (address or sync-word match; `b` is the mask) |
 | B | `CLR a` | `reg[a] <- 0`; `CLR OSR` marks OSR empty |
 | C | `ACC a` | `CRC` control, see below; `b` must be 0 |
@@ -437,7 +439,7 @@ The golden model implements these rules, and the RTL must match them.
    Autopush and an explicit `PUSH` push once.
 4. If `T=cap` and a datapath op both write `R5` in the same row, the datapath
    write wins.
-5. Only `MOV` and `CLR` reset the ISR/OSR bit counts. `XOR`, `AND` and `DEC` on
+5. Only `MOV` and `CLR` reset the ISR/OSR bit counts. `XOR`, `AND`, `DEC` and `ADD` on
    ISR/OSR leave the counts unchanged.
 6. `MATCH a, b` requires `a` in `R0`–`R5`; any other value is an encoding error.
 7. A partial `PUSH` in LSB-first mode is right-aligned as `ISR >> (in_bits - ic)`.

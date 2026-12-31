@@ -1,7 +1,9 @@
 """Unit tests of the execution semantics in docs/arch/isa.md sections 5-8."""
 
+import pytest
+
 from sw.asm import isa
-from sw.asm.asm import assemble
+from sw.asm.asm import AsmError, assemble
 from sw.asm.model import System
 from sw.tests.harness import Board, edges
 
@@ -372,3 +374,18 @@ def test_pull_on_empty_sets_underflow_and_push_on_full_sets_overflow():
     e = s.engines[0]
     assert e.hw_flags["tx_underflow"] == 1
     assert len(e.rxf) == isa.FIFO_DEPTH and e.hw_flags["rx_overflow"] == 1
+
+
+@pytest.mark.parametrize("start,n", [(5, 8), (250, 127), (3, -3), (3, -4), (0xFFFF, 1), (0, -128), (127, -127),
+                                     (128, -128), (0, 0), (7, 0), (0xFF80, 127), (0xFF81, 127), (1, -1), (0xFFF8, 8)])
+def test_add_signed_immediate(start, n):
+    src = f".pin X 0 uo0\n.reg R2 {start}\nADD R2, #{n} -> z if Z\nl: WAIT Z, X.out=1\nz: WAIT FALSE"
+    b = run(src, 10)
+    want = (start + n) & 0xFFFF
+    assert b.sys.engines[0].r[2] == want and b.traces["uo0"][-1] == (want == 0)
+
+
+def test_add_range_and_operand_errors():
+    for bad in ("ADD R0, #128", "ADD R0, #-129", "ADD R0, R1", "ADD R0"):
+        with pytest.raises(AsmError):
+            assemble(bad)
