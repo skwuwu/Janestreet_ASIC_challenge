@@ -1,10 +1,11 @@
 ; Quad SPI flash, fast read quad I/O (0xEB, 1-4-4), SPI mode 0.
 ;
 ; IO0-IO3 on uio0-uio3, SCK on uo0, CS# on uo1.
-; Host words, one byte each: number of bytes to read (1-65535 as one word),
+; Host words, one byte each: number of bytes to read (1-255; more is cut to 8 bits),
 ; command, address (3 bytes), mode byte. Each byte read is one RX word.
 ; The command goes out on IO0 alone, everything after it on four pins.
 ; SCK period: 2 * HALF cycles, HALF >= 4 (7.5 MHz at 60 MHz).
+; Small example; programs/qspi_flash.s does every command, longer transfers and polling.
 .set HALF 4
 .set DUMMY 4                    ; clocks between the mode byte and the data
 .pin IO0 0 uio0

@@ -10,8 +10,8 @@ import subprocess
 
 import pytest
 
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_sd, test_smbus, test_usb_dev
-from sw.tests.harness import (Board, CanRefNode, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
+from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_flash, test_sd, test_sd_native, test_smbus, test_usb_dev
+from sw.tests.harness import (NorFlashPeer, Board, CanRefNode, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
                               SmbusTargetPeer, lin_checksum, lin_pid, program, smbus_pec)
 
 CLI = os.environ.get("SIGROK_CLI") or shutil.which("sigrok-cli")
@@ -175,3 +175,39 @@ def test_usb_device(tmp_path):
         assert want in text, want
     r = decode(tmp_path, d.b, ["uio0", "uio1"], pk + ",usb_request", "usb_request")
     assert any("12 01 10 01 00 00 00 08 09 12 01 00 00 01 00 00 00 01" in x.upper() for x in r), r
+
+
+def test_spi_flash(tmp_path):
+    """The single-lane commands as the serial flash decoder sees them."""
+    q = test_qspi_flash
+    b = Board([program("qspi_flash.s")])
+    b.pulls = {"uio2": 1, "uio3": 1}
+    b.record("uo0", "uo1", "uio0", "uio1")
+    b.add(NorFlashPeer(busy=300))
+    b.sys.start()
+    got = b.add(HostDrain(0)).words
+    b.add(HostFeeder(0, q.cmd(0x9F, last=False) + q.get(3) + q.cmd(0x06) + q.cmd(0x20, *q.addr(0x1000))
+                     + q.wait_ready() + q.page_program(0x1000, [0xA5, 0x3C, 0x0F]) + q.read(0x1000, 3)))
+    b.run(until=lambda: len(got) == 6, limit=100_000)
+    b.run(200)
+    a = decode(tmp_path, b, ["uo0", "uo1", "uio0", "uio1"],
+               "spi:clk=0:cs=1:mosi=2:miso=3,spiflash", "spiflash")
+    for x in ("Manufacturer ID: 0xef", "Erase sector 4096 (0x001000)", "Write operation in progress.",
+              "No write operation in progress.", "Page program (addr 0x001000, 3 bytes): a5 3c 0f",
+              "Read data (addr 0x001000, 3 bytes): a5 3c 0f"):
+        assert x in a
+    assert a.count("Command: Write enable (WREN)") == 2
+
+
+def test_sd_native_commands(tmp_path):
+    """Identification on the CMD line as the SD card decoder sees it."""
+    sn = test_sd_native
+    h = sn.Host(4)
+    h.b.record("uo0", "uio0")
+    h.init(4)
+    a = decode(tmp_path, h.b, ["uo0", "uio0"], "sdcard_sd:clk=0:cmd=1", "sdcard_sd")
+    names = [x.split(" ")[0] for x in a if x.startswith(("CMD", "ACMD")) and "):" in x]
+    assert names == ["CMD0", "CMD8", "CMD55", "ACMD41", "CMD55", "ACMD41", "CMD2", "CMD3", "CMD7", "CMD55", "ACMD6"]
+    assert a.count("Transmission: host") == 11 and a.count("Transmission: card") == 10
+    crc = [x for x in a if x.startswith("CRC: ")]
+    assert crc[:2] == ["CRC: 0x4a", "CRC: 0x43"]      # the CRCs the SD specification prints

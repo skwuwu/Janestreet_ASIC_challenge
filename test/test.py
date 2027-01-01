@@ -15,10 +15,10 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
                               usb_host_words, usb_pid, usb_token, ws2812_decode,
-                              LinBus, LinNode, MdioPhyPeer, SdCardPeer, lin_checksum, lin_pid,
+                              LinBus, LinNode, MdioPhyPeer, I3cBus, I3cTarget, NorFlashPeer, SdCardPeer, SdNativeCard, lin_checksum, lin_pid,
                               UsbHostPeer, UsbMcu, USB_DEVICE_DESC, USB_NAK, SmbusHost, SmbusTargetPeer, WiredAnd, smbus_pec,
                               CanRefNode, can_safe_events, can_safe_words, modbus_crc, modbus_wave, uart_8e1)
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_read, test_sd, test_smbus, test_usb_dev
+from sw.tests import test_can_safe, test_i3c, test_lin, test_mdio, test_modbus, test_qspi_flash, test_qspi_read, test_sd, test_sd_native, test_smbus, test_usb_dev
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
@@ -793,6 +793,159 @@ async def test_qspi(dut):
     m = flash.mem
     assert agent.drains[0] == [m[(0x012345 + i) % len(m)] for i in range(9)] + \
         [m[(0xFFFFFE + i) % len(m)] for i in range(3)]
+
+
+@cocotb.test()
+async def test_i3c_ctrl(dut):
+    """I3C: ENTDAA for two targets, transfers, an interrupt from idle and one that wins the
+    header, a missing target, and a host that stops in the middle."""
+    q = test_i3c
+    a, c = I3cTarget(q.PID_A, bcr=6), I3cTarget(q.PID_C, bcr=2)
+    b = await make_board(dut, [program("i3c_ctrl.s", TIMEOUT=4096)])
+    b.pulls = q.PULLS
+    await b.load_all()
+    bus = b.add(I3cBus(a, c))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    got = agent.drains[0]
+
+    async def do(words, n=1):
+        agent.feed(0, words)
+        await b.run(until=lambda: got.count(q.FREE) >= n, limit=200_000)
+        r = list(got)
+        got.clear()
+        return r[:-1]
+    r = await do(q.daa(0x10, 0x21))
+    assert r == [q.ACK, q.ACK, *c.pid.to_bytes(6, "big"), 2, 0, q.ACK,
+                 q.ACK, *a.pid.to_bytes(6, "big"), 6, 0, q.ACK, q.NACK]
+    a.ibi = [[0xA5, 0x0F]]
+    assert await do([]) == [q.IBI, 0x43, 0xA5, 0x0F, q.END]
+    assert await do(q.write(0x10, 5, 0xC3, 0x01)) == [q.ACK, q.ACK] and c.mem[5:7] == [0xC3, 1]
+    c.ibi = [[]]
+    r = await do(q.read(0x21, 0xFE, 9) + q.write(0x33, 1), 3)
+    assert r.count(q.IBI) == 1 and r[r.index(q.IBI) + 1] == 0x21
+    assert [x for x in r if x not in (q.IBI, q.FREE, 0x21)] == [q.ACK] * 3 + [0xFE, 0xFF, q.END, q.ACK, q.NACK]
+    agent.feed(0, [q.BROADCAST])
+    await b.run(until=lambda: got == [q.ACK], limit=20_000)
+    await b.run(9000)
+    assert b.level["uio0"] and b.level["uio1"] and not any(t.errors for t in bus.targets)
+
+
+async def sd_native(dut, lanes, **kw):
+    sn = test_sd_native
+    b = await make_board(dut, [program("sd_cmd.s", HALF=4), program("sd_dat.s", UNIT=12_800)])
+    b.pulls = sn.PULLS
+    await b.load_all()
+    card = b.add(SdNativeCard(**kw))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    agent.drain(1)
+
+    async def get(e, n):
+        await b.run(until=lambda: len(agent.drains[e]) >= n, limit=300_000)
+        r = agent.drains[e][:n]
+        del agent.drains[e][:n]
+        return r
+
+    async def do(i, arg=0):
+        agent.feed(0, sn.cmd(i, arg))
+        r = await get(0, 4)
+        assert r[0] >> 8 == i and r[3] == 1, r
+    return sn, b, card, agent, get, do
+
+
+@cocotb.test()
+async def test_sd_wide(dut):
+    """Native SD bus: identification, then a block out and back on four lines, the read data
+    overlapping the response, and a read that never starts."""
+    sn, b, card, agent, get, do = await sd_native(dut, 4, nac=3, busy=8)
+    await b.run(800)
+    agent.feed(0, sn.cmd(0, 0, sn.NONE))
+    await do(8, 0x1AA)
+    for _ in range(2):
+        await do(55)
+        agent.feed(0, sn.cmd(41, 0x40300000))
+        assert (await get(0, 4))[0] >> 8 == 0x3F
+    agent.feed(0, sn.cmd(2, 0, sn.LONG))
+    assert (await get(0, 10))[9] == 1
+    await do(3)
+    await do(7, card.RCA << 16)
+    agent.feed(1, [sn.job(sn.BUSY)])
+    assert await get(1, 1) == [1]
+    await do(55, card.RCA << 16)
+    await do(6, 2)
+    d = sn.block(4)
+    w = sn.block_words(d, 4)
+    await do(24, 7)
+    agent.feed(1, [sn.job(sn.WRITE, 4)] + w)
+    assert await get(1, 1) == [5] and card.mem == {7: d}
+    agent.feed(1, [sn.job(sn.READ, 4)])
+    await b.run(until=lambda: not agent.pending, limit=10_000)
+    await do(17, 7)
+    assert await get(1, 261) == w + [2]
+    agent.feed(1, [sn.job(sn.READ, 4)])
+    assert await get(1, 1) == [8]
+    assert not card.errors and all(ok for *_, ok in card.log)
+
+
+@cocotb.test()
+async def test_sd_single(dut):
+    """One data line: a read with a good and a bad CRC16, a command without an answer."""
+    sn, b, card, agent, get, do = await sd_native(dut, 1)
+    await b.run(700)
+    card.state, card.mem[9] = "tran", sn.block(9)
+    for bad in (None, 700):
+        card.bad_data = bad
+        agent.feed(1, [sn.job(sn.READ)])
+        await b.run(until=lambda: not agent.pending, limit=10_000)
+        await do(17, 9)
+        r = await get(1, 258)
+        assert (r[-1], r[:-1] == sn.block_words(sn.block(9), 1)) == ((1, True) if bad is None else (0, False))
+    card.mute = True
+    agent.feed(0, sn.cmd(13))
+    assert await get(0, 1) == [0xFFFF]
+
+
+@cocotb.test()
+async def test_flash_ctrl(dut):
+    """Flash controller: erase, quad program with polling, and three read formats."""
+    q = test_qspi_flash
+    b = await make_board(dut, [program("qspi_flash.s")])
+    b.pulls = {"uio2": 1, "uio3": 1}
+    await b.load_all()
+    f = b.add(NorFlashPeer())
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, q.erase(0x1000) + q.quad_program(0x1000, q.DATA[:32]) + q.read(0x1000, 5)
+               + q.quad_out_read(0x1010, 6) + q.quad_read(0x1000, 33))
+    agent.drain(0)
+    await b.run(until=lambda: len(agent.drains[0]) == 2 + 3 + 3 + 17, limit=200_000)
+    await b.run(200)
+    got = agent.drains[0]
+    assert not got[0] & 1 and not got[1] & 1
+    assert q.unpack(got[2:], 5)[0] == q.DATA[:5] and q.unpack(got[5:], 6)[0] == q.DATA[16:22]
+    assert q.unpack(got[8:], 33)[0] == q.DATA[:32] + [0xFF]
+    assert not f.errors and not f.ignored and b.level["uo1"]
+
+
+@cocotb.test()
+async def test_flash_timeout(dut):
+    """A flash that never gets ready: F0, CS# high and nothing more on the bus."""
+    q = test_qspi_flash
+    b = await make_board(dut, [program("qspi_flash.s", UNIT=2560)])
+    b.pulls = {"uio2": 1, "uio3": 1}
+    await b.load_all()
+    f = b.add(NorFlashPeer(stuck=True))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, q.erase(0, limit=3) + q.cmd(0x06))
+    agent.drain(0)
+    await b.run(until=lambda: agent.drains[0], limit=40_000)
+    await b.run(8000)
+    assert agent.drains[0] == [0x0101] and b.level["uo1"]
+    assert [c for c, *_ in f.log] == [0x06, 0x20, 0x05] and not f.ignored and not f.errors
 
 
 @cocotb.test()

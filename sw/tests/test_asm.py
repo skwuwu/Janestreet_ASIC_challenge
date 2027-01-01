@@ -31,8 +31,12 @@ ROWS = {
     "lin_resp.s": 67,
     "dmx512_tx.s": 14,
     "modbus_rtu.s": 79,
+    "qspi_flash.s": 59,
     "qspi_read.s": 26,
+    "i3c_ctrl.s": 127,
     "sd_spi.s": 139,
+    "sd_cmd.s": 62,
+    "sd_dat.s": 72,
     "smbus_ctrl.s": 122,
     "smbus_tgt.s": 112,
 }

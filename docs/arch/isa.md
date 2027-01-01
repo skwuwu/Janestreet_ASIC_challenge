@@ -561,7 +561,8 @@ off. While it is on:
   steps do not fit the clock period.
 
 With the mode off the engine equals the one before this feature
-(`formal/equiv.sby`). Example: `programs/qspi_read.s`.
+(`formal/equiv.sby`). Examples: `programs/qspi_read.s`, `programs/qspi_flash.s`,
+`programs/sd_dat.s`.
 
 ## 9. IO conditioning and derived limits
 
@@ -1006,8 +1007,11 @@ framing, and the host owns everything that is not time-critical.
 | DMX512-A transmitter (`dmx512_tx.s`) | 14 | break, mark after break, slots | slot data (`uart_rx.s` receives) |
 | Modbus RTU link (`modbus_rtu.s`) | 79 | 8E1 with parity check, CRC16, 3.5-character silence, RS-485 driver enable | function codes, 1.5-character rule, retries |
 | SD card host, SPI mode (`sd_spi.s`) | 139 | commands with CRC7, responses, 512-byte blocks with CRC16, tokens, busy, timeouts | card setup, addresses, file system |
+| SD card host, native bus (`sd_cmd.s` + `sd_dat.s`, both engines) | 62 + 72 | commands with CRC7, 48 and 136-bit responses, blocks on one or four lines, CRC status, busy, timeouts, clock pause for a slow host | card setup, block CRC16 (added to writes; checked on four-line reads), file system |
+| Serial flash controller, single and quad (`qspi_flash.s`) | 59 | transactions built from write, read, dummy and poll segments; 1-1-1, 1-1-4, 1-4-4 and 4-4-4; busy polling with a limit | command set, write enable, page limits |
 | SMBus controller (`smbus_ctrl.s`) | 122 | whole transactions with PEC and block length, SCL-low timeout, bus recovery, arbitration, bus-free wait | command tables, retries |
 | SMBus target (`smbus_tgt.s`) | 112 | address match, PEC check with NACK, length check, clock stretching, timeout | what each command means, answers within the timeout |
+| I3C controller, SDR (`i3c_ctrl.s`) | 127 | open-drain and push-pull phases, ENTDAA rounds, parity and T bits, in-band interrupts with payload, hot-join, retry after losing the header, bus recovery | CCCs, address table, when to assign |
 | SWD host (`swd_host.s`) | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data and parity bits | parity, DP/AP transactions, retries on WAIT |
 | JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
 | CAN node with fault confinement (`can_safe.s`) | 255 | the five error checks, error and overload frames, TEC/REC, error passive, bus-off recovery, automatic retransmission, extended frames (receive) | frame contents; sending extended frames is not supported |
@@ -1031,6 +1035,16 @@ Limits that follow from this split, on purpose:
   (tLOW:SEXT, tLOW:MEXT). The controller stays inside them if the host pushes whole
   transactions; the target if the host answers quickly. The target has one address:
   no ARP, no general call, no alert response. SMBALERT# is a plain input of the host.
+- **I3C** is SDR only and the only controller on a pure I3C bus: no HDR modes, no role
+  handoff, no I2C devices with clock stretching. SCL is about 4.5 MHz with the default
+  timing. All address headers use open-drain timing, which the standard allows but which
+  costs speed after a repeated START. Interrupt payloads depend on the address the host
+  assigns (odd: payload).
+- **SD native** needs both engines, because read data may overlap the response. It runs
+  default speed at 3.3 V only (up to 7.5 MHz): no high speed, UHS or 1.8 V switch. Wide
+  shifts do not feed the CRC, so on four lines the host computes the four CRC16s.
+- **Serial flash** stops and stays stopped when a poll reaches its limit, so queued
+  writes cannot hit a busy chip. WP# and HOLD# need pull-ups. No DDR, no octal.
 - **JTAG** has no adaptive clocking (RTCK).
 - **PS/2** is receive only: no host-to-device commands (keyboard LEDs, mouse enable).
 

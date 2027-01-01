@@ -29,6 +29,17 @@ def test_read(half, tv):
     assert f.min_high >= half and f.min_low >= half
 
 
+def test_longest_read():
+    b = Board([program("qspi_read.s")])
+    f = b.add(flash())
+    b.sys.start()
+    got = b.add(HostDrain(0)).words
+    b.add(HostFeeder(0, read(0, 255) + read(7, 1)))
+    b.run(until=lambda: len(got) >= 256, limit=100_000)
+    b.run(200)
+    assert got == f.mem[:255] + [f.mem[7]] and len(f.log) == 2
+
+
 def test_speed():
     """Data phase at two clocks per byte: 30 Mbit/s with HALF=4 at 60 MHz."""
     b = Board([program("qspi_read.s")])

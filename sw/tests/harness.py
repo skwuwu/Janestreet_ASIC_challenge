@@ -2325,3 +2325,604 @@ class QspiFlashPeer:
         if sck != self.sck:
             self.last_edge = b.t
         self.sck, self.cs = sck, cs
+
+
+class NorFlashPeer:
+    """Serial NOR flash: single, 1-1-4, 1-4-4 and QPI (4-4-4) transfers, mode 0.
+    Programming only clears bits and wraps in the page, needs WEL, takes `busy` cycles
+    and happens when CS# rises on a byte boundary. While busy only status reads work.
+    It samples on rising edges and changes outputs 1 + `tv` cycles after falling ones."""
+
+    IO = [f"uio{i}" for i in range(4)]
+    # command: (address lanes or 0, clocks between address and data, data lanes, output)
+    CMDS = {0x9F: (0, 0, 1, True), 0x05: (0, 0, 1, True), 0x06: (0, 0, 0, False),
+            0x04: (0, 0, 0, False), 0x38: (0, 0, 0, False), 0xFF: (0, 0, 0, False),
+            0x03: (1, 0, 1, True), 0x6B: (1, 8, 4, True), 0xEB: (4, 6, 4, True),
+            0x02: (1, 0, 1, False), 0x32: (1, 0, 4, False), 0x20: (1, 0, 0, False)}
+
+    def __init__(self, size=1 << 16, busy=3000, tv=0, stuck=False):
+        self.mem = [0xFF] * size
+        self.busy, self.tv, self.stuck = busy, tv, stuck
+        self.wel = self.qpi = False
+        self.until = -1                 # busy up to this time
+        self.sck, self.cs, self.pending = 0, 1, []
+        self.log, self.ignored, self.errors = [], [], []
+        self.min_high = self.min_low = self.min_cs = 1 << 30
+        self.last_edge = self.cs_rise = -1 << 20
+
+    def status(self):
+        return int(self.wip()) | self.wel << 1
+
+    def wip(self):
+        return self.board.t < self.until
+
+    def release(self):
+        self.pending = []
+        for p in self.IO:
+            self.board.drive.pop(p, None)
+
+    def out(self):
+        k, lanes = self.sent, 4 if self.qpi else self.fmt[2]
+        i, sh = divmod(k * lanes, 8)
+        if self.cmd == 0x05:
+            byte = self.status()
+        elif self.cmd == 0x9F:
+            byte = [0xEF, 0x40, 0x18][i % 3]
+        else:
+            byte = self.mem[(self.addr + i) % len(self.mem)]
+        v = byte >> (8 - lanes - sh) & (1 << lanes) - 1
+        self.pending.append((self.board.t + self.tv, (lanes, v)))
+        self.sent += 1
+
+    def rise(self, io):
+        """One clock of command, address, gap or data in."""
+        self.n += 1
+        one = 4 if self.qpi else 1
+        if self.phase == "cmd":
+            self.sh = self.sh << one | io & (1 << one) - 1
+            self.k += one
+            if self.k == 8:
+                self.cmd = self.sh
+                self.fmt = self.CMDS.get(self.cmd)
+                if self.fmt is None:
+                    self.errors.append(f"unknown command {self.cmd:#x}")
+                    self.phase = "dead"
+                elif self.wip() and self.cmd != 0x05:
+                    self.ignored.append(self.cmd)
+                    self.phase = "dead"
+                else:
+                    self.phase = "addr" if self.fmt[0] else "data"
+                self.k = self.sh = 0
+        elif self.phase == "addr":
+            n = 4 if self.qpi else self.fmt[0]
+            self.sh = self.sh << n | io & (1 << n) - 1
+            self.k += n
+            if self.k == 24:
+                self.addr, self.k, self.sh = self.sh, 0, 0
+                self.phase = "gap" if self.fmt[1] else "data"
+        elif self.phase == "gap":
+            self.k += 1
+            if self.k == self.fmt[1]:
+                if hasattr(b := self.board, "sys") and b.sys.uio()[1] & 0xF:
+                    self.errors.append("pins still driven in the last dummy clock")
+                self.phase, self.k = "data", 0
+        elif self.phase == "data" and not self.fmt[3]:
+            n = 4 if self.qpi else self.fmt[2]
+            if not n:
+                self.errors.append(f"extra clock in {self.cmd:#x}")
+                return
+            self.sh = self.sh << n | io & (1 << n) - 1
+            self.k += n
+            if self.k == 8:
+                self.data.append(self.sh)
+                self.k = self.sh = 0
+
+    def finish(self):
+        b = self.board
+        if self.phase == "dead":
+            return
+        if self.phase != "data" or self.k:
+            self.errors.append(f"CS# rose inside a byte or header ({self.phase}, {self.k})")
+            return
+        c = self.cmd
+        self.log.append((c, self.addr, list(self.data) if self.data else self.sent))
+        if c == 0x06:
+            self.wel = True
+        elif c == 0x04:
+            self.wel = False
+        elif c in (0x38, 0xFF):
+            self.qpi = c == 0x38
+        elif c in (0x02, 0x32, 0x20):
+            if not self.wel:
+                self.ignored.append(c)
+                return
+            if c == 0x20:
+                a = self.addr & ~0xFFF
+                self.mem[a:a + 4096] = [0xFF] * 4096
+            else:
+                for i, d in enumerate(self.data):
+                    self.mem[self.addr & ~0xFF | (self.addr + i) & 0xFF] &= d
+            self.wel = False
+            self.until = b.t + (1 << 40 if self.stuck else self.busy)
+
+    def tick(self):
+        b = self.board
+        cs, sck = b.level["uo1"], b.level["uo0"]
+        io = sum(b.level[p] << i for i, p in enumerate(self.IO))
+        if self.cs and not cs:
+            if sck:
+                self.errors.append("SCK high when CS# fell")
+            self.min_cs = min(self.min_cs, b.t - self.cs_rise)
+            self.phase, self.n, self.k, self.sh = "cmd", 0, 0, 0
+            self.cmd = self.addr = self.sent = 0
+            self.data, self.fmt = [], None
+        elif not cs and sck != self.sck:
+            w = b.t - self.last_edge
+            if sck:
+                if self.n:
+                    self.min_low = min(self.min_low, w)
+                self.rise(io)
+            else:
+                self.min_high = min(self.min_high, w)
+                if self.phase == "data" and self.fmt[3]:
+                    self.out()
+        elif cs and not self.cs:
+            self.cs_rise = b.t
+            self.release()
+            self.finish()
+        while self.pending and self.pending[0][0] <= b.t:
+            lanes, v = self.pending.pop(0)[1]
+            if lanes == 1:
+                b.drive["uio1"] = v
+            else:
+                for i, p in enumerate(self.IO):
+                    b.drive[p] = v >> i & 1
+        if sck != self.sck:
+            self.last_edge = b.t
+        self.sck, self.cs = sck, cs
+
+
+# ---------------------------------------------------------------- SD card, native bus
+
+
+def sd_bits(value, n):
+    return [value >> i & 1 for i in reversed(range(n))]
+
+
+def sd_block_lanes(data, lanes):
+    """Line levels of a data block per clock, without start and end: data and CRC16s."""
+    bits = [b for d in data for b in sd_bits(d, 8)]
+    if lanes == 1:
+        return bits + sd_bits(crc16_ccitt(data), 16)
+    out = [bits[i] << 3 | bits[i + 1] << 2 | bits[i + 2] << 1 | bits[i + 3] for i in range(0, len(bits), 4)]
+    crcs = []
+    for lane in range(4):
+        b = [v >> lane & 1 for v in out]
+        crcs.append(sd_bits(crc16_ccitt([int("".join(map(str, b[i:i + 8])), 2) for i in range(0, len(b), 8)]), 16))
+    return out + [sum(crcs[lane][i] << lane for lane in range(4)) for i in range(16)]
+
+
+class SdNativeCard:
+    """SDHC card on the native bus: identification, bus width, single and multiple block
+    transfers. CRC7 and CRC16 are always checked and wrong commands get no answer, as on a
+    real card. Samples on rising edges, changes lines 1 + `tv` cycles after falling ones.
+    `ncr`: clocks from command to response; `nac`: from command to read data."""
+
+    CID = bytes(range(0x11, 0x20))
+    RCA = 0xB368
+
+    def __init__(self, ncr=2, nac=2, busy=20, tv=0, init=2):
+        self.ncr, self.nac, self.busy, self.tv, self.left = ncr, nac, busy, tv, init
+        self.mem, self.log, self.errors, self.writes = {}, [], [], []
+        self.state, self.app, self.lanes, self.clocks = "idle", False, 1, 0
+        self.psck, self.inp = 0, None
+        self.cq, self.dq = [], []       # per clock: level or None, for CMD and DAT
+        self.rx = None                  # block being received
+        self.multi = None               # (command, next address)
+        self.pending = []
+        self.mute, self.bad_crc, self.bad_data, self.bad_end, self.stuck = False, False, None, False, False
+        self.since_resp = 1 << 20
+        self.min_gap = 1 << 20
+        self.min_high = self.min_low = 1 << 30
+        self.last_edge = 0
+        self.last_cmd_change = self.prev = None
+        self.min_setup = self.min_hold = 1 << 30
+        self.change = 0
+        self.rise_t = -1 << 20
+
+    def respond(self, bits):
+        if self.mute:
+            return
+        if self.bad_end:
+            bits = bits[:-1] + [0]
+        self.cq = [None] * (self.ncr - 1) + bits + [None]
+        self.since_resp = -len(self.cq)
+
+    def r48(self, idx, arg, crc=True):
+        c = crc7([idx, *arg.to_bytes(4, "big")]) if crc else 0x7F
+        self.respond(sd_bits(idx, 8) + sd_bits(arg, 32) + sd_bits(c ^ self.bad_crc, 7) + [1])
+
+    def status(self):
+        return {"idle": 0, "ready": 1, "ident": 2, "stby": 3, "tran": 4, "data": 5, "rcv": 6}[self.state] << 9 | 0x100
+
+    def read_block(self, addr, gap):
+        d = self.mem.get(addr, [0xFF] * 512)
+        v = sd_block_lanes(d, self.lanes)
+        if self.bad_data is not None:
+            v[self.bad_data] ^= 1
+        full = (1 << self.lanes) - 1
+        self.dq += [None] * (gap - 1) + [0] + v + [full] + [None]
+
+    def command(self, bits):
+        idx = int("".join(map(str, bits[2:8])), 2)
+        arg = int("".join(map(str, bits[8:40])), 2)
+        ok = crc7([0x40 | idx, *arg.to_bytes(4, "big")]) == int("".join(map(str, bits[40:47])), 2)
+        ok &= bits[1] == 1 and bits[47] == 1
+        app, self.app = self.app, False
+        self.log.append((("A" if app else "") + str(idx), arg, ok))
+        if not ok or self.clocks < 74:
+            return
+        st = self.state
+        if idx == 0:
+            self.state = "idle"
+        elif idx == 8 and st == "idle":
+            self.r48(8, arg & 0xFFF)
+        elif idx == 55:
+            self.app = True
+            self.r48(55, self.status() | 0x20)
+        elif app and idx == 41 and st == "idle":
+            self.left -= 1
+            self.r48(0x3F, 0x40FF8000 | (self.left <= 0) << 31, crc=False)
+            if self.left <= 0:
+                self.state = "ready"
+        elif idx == 2 and st == "ready":
+            self.state = "ident"
+            self.respond(sd_bits(0x3F, 8) + [b for d in self.CID for b in sd_bits(d, 8)]
+                         + sd_bits(crc7(self.CID) ^ self.bad_crc, 7) + [1])
+        elif idx == 3 and st == "ident":
+            self.state = "stby"
+            self.r48(3, self.RCA << 16 | 0x500)
+        elif idx == 7 and st == "stby" and arg >> 16 == self.RCA:
+            self.state = "tran"
+            self.r48(7, self.status())
+            self.dq = [None] * 2 + [0] * self.busy
+        elif idx == 13:
+            self.r48(13, self.status())
+        elif app and idx == 6 and st == "tran":
+            self.lanes = {0: 1, 2: 4}[arg & 3]
+            self.r48(6, self.status())
+        elif idx in (17, 18) and st == "tran":
+            self.r48(idx, self.status())
+            self.dq = []
+            self.read_block(arg, self.nac)
+            if idx == 18:
+                self.state, self.multi = "data", (18, arg + 1)
+        elif idx in (24, 25) and st == "tran":
+            self.state = "rcv"
+            self.r48(idx, self.status())
+            self.multi = (idx, arg)
+            self.rx = []
+        elif idx == 12 and st in ("data", "rcv"):
+            self.r48(12, self.status())
+            self.state, self.multi, self.rx = "tran", None, None
+            self.dq = [None] * 2 + [0] * self.busy if st == "rcv" else []
+        # everything else: illegal, no response
+
+    def data_in(self, dat):
+        full = (1 << self.lanes) - 1
+        v = dat & full
+        if self.rx == [] and v == full:
+            return
+        if not self.rx:
+            if v:
+                self.errors.append(f"start bit {v:x}")
+            if self.cq:
+                self.errors.append("write data during the response")
+        self.rx.append(v)
+        n = 4096 // self.lanes + 16
+        if len(self.rx) == n + 2:
+            if v != full:
+                self.errors.append("no end bit")
+            if hasattr(self.board, "sys") and not self.board.sys.uio()[1] & 0x10:
+                self.errors.append("end bit not driven")
+            cmd, addr = self.multi
+            bits = [b for x in self.rx[1:-17] for b in sd_bits(x, self.lanes)]
+            d = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, 4096, 8)]
+            ok = sd_block_lanes(d, self.lanes) == self.rx[1:-1]
+            self.writes.append((addr, ok))
+            if ok:
+                self.mem[addr] = d
+            self.rx = [] if cmd == 25 else None
+            if cmd == 24:
+                self.state = "tran"
+            self.multi = (cmd, addr + 1)
+            stat = [0] + sd_bits(2 if ok else 5, 3) + [1]
+            self.dq = [None] + [("s", b) for b in stat] + [("s", 0)] * (200_000 if self.stuck else self.busy * ok)
+
+    def tick(self):
+        b = self.board
+        lv = b.level
+        sck, cmd = lv["uo0"], lv["uio0"]
+        dat = sum(lv[f"uio{4 + i}"] << i for i in range(4))
+        if (cmd, dat) != self.prev:
+            self.change, self.prev = b.t, (cmd, dat)
+            if not self.cq and not self.dq:
+                self.min_hold = min(self.min_hold, b.t - self.rise_t)
+        if sck != self.psck:
+            w = b.t - self.last_edge
+            self.last_edge = b.t
+            if sck:
+                self.min_low = min(self.min_low, w)
+                self.min_setup = min(self.min_setup, b.t - self.change)
+                self.rise_t = b.t
+                self.clocks += 1
+                self.since_resp += 1
+                if self.inp is None and not cmd and not self.cq:
+                    self.inp = []
+                    self.min_gap = min(self.min_gap, self.since_resp)
+                if self.inp is not None:
+                    self.inp.append(cmd)
+                    if len(self.inp) == 48:
+                        bits, self.inp = self.inp, None
+                        self.command(bits)
+                if self.rx is not None and not self.dq and "uio4" not in b.drive:
+                    self.data_in(dat)
+            else:
+                self.min_high = min(self.min_high, w)
+                c = self.cq.pop(0) if self.cq else None
+                if not self.dq and self.multi and self.multi[0] == 18:
+                    self.read_block(self.multi[1], 2)
+                    self.multi = (18, self.multi[1] + 1)
+                d = self.dq.pop(0) if self.dq else None
+                self.pending.append((b.t + self.tv, c, d))
+        self.psck = sck
+        while self.pending and self.pending[0][0] <= b.t:
+            _, c, d = self.pending.pop(0)
+            if c is None:
+                b.drive.pop("uio0", None)
+            else:
+                b.drive["uio0"] = c
+            for i in range(4):
+                if d is None or (i and (self.lanes == 1 or isinstance(d, tuple))):
+                    b.drive.pop(f"uio{4 + i}", None)
+                else:
+                    b.drive[f"uio{4 + i}"] = d[1] if isinstance(d, tuple) else d >> i & 1
+
+
+# ---------------------------------------------------------------- I3C
+
+
+class I3cBus:
+    """Targets on one SDA line (uio0), SCL is uio1. Zeros win in open drain; a target that
+    drives a one against a zero is an error."""
+
+    def __init__(self, *targets):
+        self.targets = targets
+        self.min_low = self.min_high = self.min_header_low = 1 << 30
+        self.scl, self.last = 1, 0
+        self.events = []                # START, Sr, STOP as all targets see them
+
+    def tick(self):
+        b = self.board
+        sda, scl = b.level["uio0"], b.level["uio1"]
+        for t in self.targets:
+            t.bus = self
+            t.step(b.t, sda, scl)
+        if scl != self.scl:
+            w = b.t - self.last
+            self.last = b.t
+            if scl:
+                self.min_low = min(self.min_low, w)
+                if any(t.phase in ("addr", "daa", "daaddr") and t.n for t in self.targets):
+                    self.min_header_low = min(self.min_header_low, w)
+            else:
+                self.min_high = min(self.min_high, w)
+        self.scl = scl
+        d = [t.sda for t in self.targets if t.sda is not None]
+        assert not (0 in d and 1 in d), f"t={b.t}: targets drive against each other"
+        b.drive["uio0"] = d[0] if d else None
+
+
+class I3cTarget:
+    """SDR target: ENTDAA, SETDASA, RSTDAA, ENEC/DISEC, GETPID/GETBCR/GETDCR, private
+    transfers on a register file with an index byte, in-band interrupts, hot-join.
+    Changes SDA 1 + `tv` cycles after falling SCL edges, samples on rising ones."""
+
+    def __init__(self, pid, bcr=0, dcr=0, static=None, tv=0, mem=None, dyn=None):
+        self.pid, self.bcr, self.dcr, self.static, self.tv, self.dyn = pid, bcr, dcr, static, tv, dyn
+        self.mem = list(mem or range(256))
+        self.ptr, self.index_next = 0, True
+        self.ibi = []                   # queued interrupts: payload bytes
+        self.hot_join = self.request_role = False
+        self.enabled = True
+        self.nack_next = 0
+        self.writes, self.errors, self.served, self.refused = [], [], [], 0
+        self.phase, self.sda, self.queue = "idle", None, []
+        self.psda = self.pscl = 1
+        self.n = self.sh = 0
+        self.ccc = None
+        self.daa = False
+        self.free_since = 0
+        self.asking = None
+
+    def put(self, v):
+        self.queue.append((self.t + self.tv, v))
+
+    def wants(self):
+        if self.hot_join and self.dyn is None:
+            return 0x04
+        if self.dyn is not None and self.request_role:
+            return self.dyn << 1
+        if self.dyn is not None and self.ibi and self.enabled:
+            return self.dyn << 1 | 1
+        return None
+
+    def step(self, t, sda, scl):
+        self.t = t
+        if scl and self.pscl and sda != self.psda:
+            if sda:
+                self.phase, self.ccc, self.daa, self.free_since, self.index_next = "idle", None, False, t, True
+                self.queue, self.sda, self.asking = [], None, None
+            else:
+                fresh = self.phase == "idle" and self.ccc is None and self.free_since is not None
+                self.phase, self.n, self.sh, self.index_next = "addr", 0, 0, True
+                self.asking = self.wants() if fresh else None
+                self.free_since = None
+                if self.asking is None and self.sda is not None:
+                    self.queue.append((t, None))
+        elif scl and not self.pscl:
+            self.rise(sda)
+        elif not scl and self.pscl:
+            self.fall()
+        if self.free_since is not None and self.wants() is not None and t - self.free_since > 60 and sda and scl:
+            self.sda = 0                # bus available: ask for the bus
+        while self.queue and self.queue[0][0] <= t:
+            self.sda = self.queue.pop(0)[1]
+        self.psda, self.pscl = sda, scl
+
+    def rise(self, sda):
+        self.n += 1
+        p = self.phase
+        if p in ("addr", "rx", "daaddr"):
+            if self.n <= 8:
+                self.sh = self.sh << 1 | sda
+                if p == "addr" and self.asking is not None and sda != self.asking >> (8 - self.n) & 1:
+                    self.asking = None  # lost the arbitration
+            elif p == "rx":
+                if bin(self.sh).count("1") + sda & 1 != 1:
+                    self.errors.append("parity")
+                    self.phase = "dead"
+                else:
+                    self.byte(self.sh)
+            elif p == "addr" and self.asking is not None:
+                self.accepted = not sda
+        elif p == "daa" and sda != self.bits[self.n - 1]:
+            self.phase = "dead"         # a lower PID wins
+            self.put(None)
+        elif p == "tx" and self.n == 9 and self.more:
+            self.put(None)              # T=1: the controller may take SDA now
+
+    def fall(self):
+        p, n = self.phase, self.n
+        if p == "addr":
+            if self.asking is not None:
+                if n < 8:
+                    self.put(0 if not self.asking >> (7 - n) & 1 else None)
+                elif n == 8:
+                    self.put(None)
+                else:
+                    self.asked()
+            elif n < 8:
+                self.put(None)
+            elif n == 8:
+                self.next = self.header(self.sh)
+                self.put(0 if self.next else None)
+                if not self.next:
+                    self.phase = "dead"
+            else:
+                self.put(None)
+                self.begin(self.next)
+        elif p == "rx" and n == 9:
+            self.n = self.sh = 0
+        elif p == "tx":
+            if n == 9:
+                if not self.more:
+                    self.put(None)
+                    self.phase = "dead"
+                    return
+                self.n = n = 0
+                self.cur = self.data.pop(0)
+            if n < 8:
+                self.put(self.cur >> (7 - n) & 1)
+            else:
+                self.more = bool(self.data)
+                self.put(int(self.more))
+        elif p == "daa":
+            if n < 64:
+                self.put(None if self.bits[n] else 0)
+            else:
+                self.put(None)
+                self.phase, self.n, self.sh = "daaddr", 0, 0
+        elif p == "daaddr":
+            if n == 8:
+                ok = bin(self.sh).count("1") & 1 and not self.nack_next
+                if ok:
+                    self.dyn = self.sh >> 1
+                self.nack_next = max(0, self.nack_next - 1)
+                self.put(0 if ok else None)
+            elif n == 9:
+                self.put(None)
+                self.phase = "dead"
+
+    def asked(self):
+        if not self.accepted:
+            self.refused += 1
+            self.request_role = self.phase = None
+            self.phase = "dead"
+        elif self.asking == 0x04:
+            self.hot_join, self.phase = False, "dead"
+        else:
+            data = self.ibi.pop(0)
+            self.served.append(data)
+            if self.bcr & 4:
+                self.begin(("tx", list(data)))
+            else:
+                self.phase = "dead"
+
+    def header(self, byte):
+        a, r = byte >> 1, byte & 1
+        if a == 0x7E:
+            if not r:
+                self.ccc = None
+                return ("rx", "ccc")
+            return ("daa",) if self.daa and self.dyn is None else None
+        if self.ccc == 0x87 and self.static is not None and a == self.static and not r:
+            return ("rx", "setdasa")
+        if self.dyn is None or a != self.dyn:
+            return None
+        if self.nack_next:
+            self.nack_next -= 1
+            return None
+        if self.ccc is not None and self.ccc & 0x80:
+            get = {0x8D: list(self.pid.to_bytes(6, "big")), 0x8E: [self.bcr], 0x8F: [self.dcr]}
+            if r:
+                return ("tx", list(get[self.ccc])) if self.ccc in get else None
+            return ("rx", "direct")
+        if r:
+            d = [self.mem[(self.ptr + i) & 0xFF] for i in range(256 - self.ptr)]
+            return ("tx", d)
+        return ("rx", "private")
+
+    def begin(self, nxt):
+        self.n = self.sh = 0
+        self.phase = nxt[0]
+        if nxt[0] == "tx":
+            self.data = nxt[1]
+            self.cur = self.data.pop(0)
+            self.more = True
+            self.put(self.cur >> 7)
+        elif nxt[0] == "rx":
+            self.what = nxt[1]
+        else:
+            v = self.pid << 16 | self.bcr << 8 | self.dcr
+            self.bits = [v >> i & 1 for i in reversed(range(64))]
+            self.put(None if self.bits[0] else 0)
+
+    def byte(self, d):
+        if self.what == "ccc" and self.ccc is None:
+            self.ccc = d
+            if d == 0x06:
+                self.dyn = None
+            elif d == 0x07:
+                self.daa = True
+        elif self.what == "setdasa":
+            self.dyn = d >> 1
+        elif self.what in ("ccc", "direct"):
+            if self.ccc & 0x7F in (0, 1) and d & 1:
+                self.enabled = self.ccc & 0x7F == 0
+        elif self.index_next:
+            self.ptr, self.index_next = d, False
+        else:
+            self.mem[self.ptr] = d
+            self.writes.append((self.ptr, d))
+            self.ptr = self.ptr + 1 & 0xFF
