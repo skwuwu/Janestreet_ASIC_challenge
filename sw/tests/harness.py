@@ -2926,3 +2926,325 @@ class I3cTarget:
             self.mem[self.ptr] = d
             self.writes.append((self.ptr, d))
             self.ptr = self.ptr + 1 & 0xFF
+
+
+# ---------------------------------------------------------------- I2S
+
+
+class I2sCodec:
+    """Other end of an I2S link. As a target it follows BCLK (uo0) and WS (uo1), as a
+    controller it makes them on ui0 and ui1 with `half` cycles (may be a fraction) per half
+    period and `slot` bits per channel. `got`: (channel, bits) of each finished slot."""
+
+    def __init__(self, samples, slot=16, half=None, tv=2, ws_skew=0):
+        self.samples, self.slot, self.half, self.tv, self.skew = iter(samples), slot, half, tv, ws_skew
+        self.master = half is not None
+        self.bck, self.ws, self.n = (0, 1, 0)
+        self.got, self.bits, self.chan = [], None, None
+        self.cur, self.pending = [], []
+        self.high, self.low = set(), set()      # widths seen
+        self.last, self.first_ws, self.ws_out, self.dout = None, None, [], 0
+        self.next_edge, self.count = None, 0
+        self.errors = []
+
+    def word(self):
+        v = next(self.samples, 0)
+        return [v >> i & 1 for i in reversed(range(self.slot))]
+
+    def rise(self, ws, din):
+        if self.first_ws is None:
+            self.first_ws = ws
+        if self.bits is not None:
+            self.bits.append(din)
+        if ws != self.chan:             # this was the last bit of the old channel
+            if self.bits is not None:
+                self.got.append((self.chan, self.bits))
+            if self.bits is not None or ws == 0:
+                self.bits = []
+            self.chan = ws
+            self.start = True
+
+    def fall(self):
+        """The next data bit, one BCLK after WS changed."""
+        if getattr(self, "start", False):
+            self.cur, self.start = self.word() if self.bits is not None else [], False
+        return self.cur.pop(0) if self.cur else 0
+
+    def tick(self):
+        b = self.board
+        t = b.t
+        if self.master:
+            din = b.level["uo0"]
+            if self.next_edge is None:
+                self.next_edge = t + 50.0
+            if t >= self.next_edge:
+                self.next_edge += self.half
+                self.bck ^= 1
+                if self.bck:
+                    self.rise(self.ws, din)
+                else:
+                    self.count += 1
+                    d = self.fall()
+                    if self.count % self.slot == 0:
+                        self.ws ^= 1
+                    self.pending.append((t + self.tv, d))
+            if din != self.dout and self.bck:
+                self.errors.append(f"data changed while BCLK is high at {t}")
+            self.dout = din
+            self.ws_out.append(self.ws)
+            b.drive["ui0"] = self.bck
+            b.drive["ui1"] = self.ws_out[max(0, len(self.ws_out) - 1 - self.skew)]
+        else:
+            bck, ws, din = b.level["uo0"], b.level["uo1"], b.level["uo2"]
+            if bck != self.bck:
+                w, self.last = self.last is not None and t - self.last, t
+                if w:
+                    (self.low if bck else self.high).add(w)
+                if bck:
+                    self.rise(ws, din)
+                else:
+                    self.pending.append((t + self.tv, self.fall()))
+            self.bck = bck
+        while self.pending and self.pending[0][0] <= t:
+            b.drive["ui2" if self.master else "ui0"] = self.pending.pop(0)[1]
+
+
+# ---------------------------------------------------------------- RFFE
+
+
+class RffeDevice:
+    """RFFE device with a unique address (and the broadcast address 0), 64K registers,
+    all register commands. Samples on falling, drives on rising edges. A frame with wrong
+    parity ends the sequence without effect."""
+
+    def __init__(self, usid, tv=1):
+        self.usid, self.tv = usid, tv
+        self.mem, self.log, self.errors = {}, [], []
+        self.state, self.sck, self.sd, self.high = "idle", 0, 0, 0
+        self.pending, self.corrupt = [], False
+        self.min_half = 1 << 30
+        self.last, self.idle, self.ssc_low = 0, [], None
+
+    def expect(self, n, then):
+        self.n, self.sh, self.then, self.state = n + 1, 0, then, "rx"
+
+    def put(self, v):
+        self.pending.append((self.board.t + self.tv, v))
+
+    def command(self, v):
+        sa, c = v >> 8, v & 0xFF
+        if sa not in (self.usid, 0):
+            self.state = "idle"
+            return
+        self.sa, self.cmd = sa, c
+        if c & 0x80:
+            self.write(0, [c & 0x7F])
+        elif c >> 5 == 2:
+            self.expect(8, lambda d: self.write(c & 31, [d]))
+        elif c >> 5 == 3:
+            self.read(c & 31, 1)
+        else:
+            long, rd = (c >> 4 == 3), c >> 5 == 1 if c >> 4 != 3 else c >> 3 & 1
+            n = (c & 7 if long else c & 15) + 1
+            self.todo, self.addr, self.data = n, 0, []
+            left = [2 if long else 1]
+
+            def address(d):
+                self.addr, left[0] = self.addr << 8 | d, left[0] - 1
+                if left[0]:
+                    self.expect(8, address)
+                elif rd:
+                    self.read(self.addr, n)
+                else:
+                    self.expect(8, data)
+
+            def data(d):
+                self.data.append(d)
+                if len(self.data) == n:
+                    self.write(self.addr, self.data)
+                else:
+                    self.expect(8, data)
+            self.expect(8, address)
+
+    def write(self, a, data):
+        self.todo_write = (a, data)
+        self.state, self.parks = "park", 1
+
+    def read(self, a, n):
+        if self.sa == 0:
+            self.errors.append("read from the broadcast address")
+        bits = []
+        for i in range(n):
+            d = self.mem.get(a + i, (a + i) * 7 + 3 & 0xFF)
+            b = [d >> k & 1 for k in reversed(range(8))]
+            bits += b + [(sum(b) + 1 + self.corrupt) & 1]
+        self.out, self.state, self.parks = bits, "turn", 1
+        self.log.append(("r", a, n))
+
+    def tick(self):
+        b = self.board
+        t, sck, sd = b.t, b.level["uo0"], b.level["uio0"]
+        if sck != self.sck:
+            self.min_half = min(self.min_half, t - self.last)
+            if self.ssc:                # first clock of a sequence
+                self.ssc_low = t - self.ssc_end
+            self.last = t
+            (self.rise if sck else self.fall)(sd)
+            self.ssc = 0
+        elif not sck:
+            if sd and not self.sd:
+                self.ssc = t
+            elif self.sd and not sd and self.ssc:
+                if self.state not in ("idle", "dead"):
+                    self.errors.append(f"sequence start in state {self.state}")
+                self.ssc_width, self.ssc_end = t - self.ssc, t
+                self.idle.append(self.ssc - self.last)
+                self.expect(12, self.command)
+        self.sck, self.sd = sck, sd
+        if "uio0" in b.drive and b.sys.uio()[1] & 1:
+            self.errors.append("controller and device both drive")
+        while self.pending and self.pending[0][0] <= t:
+            v = self.pending.pop(0)[1]
+            if v is None:
+                b.drive.pop("uio0", None)
+            else:
+                b.drive["uio0"] = v
+
+    ssc = ssc_width = ssc_end = 0
+
+    def fall(self, sd):
+        if self.state == "rx":
+            self.sh, self.n = self.sh << 1 | sd, self.n - 1
+            if self.n == 0:
+                if bin(self.sh).count("1") & 1:
+                    self.then(self.sh >> 1)
+                else:
+                    self.errors.append("parity")
+                    self.state = "dead"
+        elif self.state == "park":
+            if sd:
+                self.errors.append("bus park not low")
+            a, data = self.todo_write
+            for i, d in enumerate(data):
+                self.mem[a + i] = d
+            self.log.append(("w", a, list(data)))
+            self.state = "idle"
+        elif self.state == "turn":
+            self.state = "tx"
+        elif self.state == "txpark":
+            self.put(None)
+            self.state = "idle"
+
+    def rise(self, sd):
+        if self.state == "tx":
+            if self.out:
+                self.put(self.out.pop(0))
+            else:
+                self.put(0)
+                self.state = "txpark"
+
+
+# ---------------------------------------------------------------- DALI
+
+
+class DaliBus:
+    """DALI bus: low while anybody pulls it (uo0 low, or a wave added with `send`). Decodes
+    every frame on it from the edge times; `gear(bits)` may return (delay, byte) replies."""
+
+    def __init__(self, te, gear=None, dead=False):
+        self.te, self.gear, self.dead = te, gear, dead
+        self.level, self.edges, self.frames = 1, [], []
+        self.waves = []                 # [start, levels per half bit, half bit length]
+        self.gaps, self.last_end = [], None
+
+    def send(self, start, bits, te=None):
+        lv = [0, 1]
+        for x in bits:
+            lv += [1 - x, x]
+        self.waves.append((start, lv, te or self.te))
+
+    def reply(self, delay, byte, te=None):
+        self.send(self.board.t + delay, [byte >> i & 1 for i in reversed(range(8))], te)
+
+    def tick(self):
+        b = self.board
+        t = b.t
+        v = b.level["uo0"]
+        for s, lv, te in self.waves:
+            k = int((t - s) // te)
+            if 0 <= k < len(lv):
+                v &= lv[k]
+        if self.dead:
+            v = 0
+        b.drive["ui0"] = v
+        if v != self.level:
+            if not self.edges and self.last_end is not None:
+                self.gaps.append(t - self.last_end)
+            self.edges.append(t)
+            self.level = v
+        elif self.edges and v and t - self.edges[-1] > 3.5 * self.te:
+            self.last_end = self.edges[-1]
+            self.frames.append(self.decode(self.edges))
+            self.edges = []
+            if self.gear:
+                for r in self.gear(self.frames[-1]) or ():
+                    self.reply(*r)
+
+    def decode(self, e):
+        """Half-bit levels from the run lengths; None if it is no Manchester code."""
+        lv, v = [], 0
+        for a, b in zip(e, e[1:]):
+            n = (b - a) / self.te
+            if min(abs(n - 1), abs(n - 2)) > 0.25:
+                return None
+            lv += [v] * round(n)
+            v ^= 1
+        lv += [1] * (len(lv) % 2)
+        pairs = list(zip(lv[::2], lv[1::2]))
+        if any(x == y for x, y in pairs) or pairs[0] != (0, 1):
+            return None
+        return [y for _, y in pairs[1:]]
+
+
+# ---------------------------------------------------------------- SENT
+
+SENT_CRC = [0, 13, 7, 10, 14, 3, 9, 4, 1, 12, 6, 11, 15, 2, 8, 5]   # table of SAE J2716
+
+
+def sent_crc(nibbles):
+    c = 5
+    for n in nibbles:
+        c = SENT_CRC[c] ^ n
+    return SENT_CRC[c]
+
+
+class SentSensor:
+    """Sends SENT frames on ui0: pulses of `low` low ticks, tick length in cycles (may be a
+    fraction), edges moved by up to `jitter` cycles."""
+
+    def __init__(self, tick, jitter=0, rng=None, low=5):
+        self.tk, self.jitter, self.rng, self.low = tick, jitter, rng, low
+        self.falls = [200.0]            # start of each pulse
+
+    def pulse(self, ticks):
+        self.falls.append(self.falls[-1] + ticks * self.tk)
+
+    def frame(self, status, data, crc=None, pause=0, skip=None):
+        self.pulse(56)
+        ns = [status, *data, sent_crc(data) if crc is None else crc]
+        for i, n in enumerate(ns):
+            if i != skip:
+                self.pulse(12 + n)
+        if pause:
+            self.pulse(pause)
+
+    def wave(self):
+        j = (lambda: self.rng.uniform(-self.jitter, self.jitter)) if self.jitter else (lambda: 0)
+        self.ev = [x for f in self.falls for x in ((f + j(), 0), (f + j() + self.low * self.tk, 1))]
+        return self
+
+    def tick(self):
+        b = self.board
+        b.drive.setdefault("ui0", 1)
+        while self.ev and self.ev[0][0] <= b.t:
+            b.drive["ui0"] = self.ev.pop(0)[1]

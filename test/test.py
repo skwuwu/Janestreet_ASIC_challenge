@@ -15,10 +15,10 @@ from sw.tests.harness import (PROGRAMS, CanBus, CanNodePeer, I2cControllerPeer, 
                               SpiControllerPeer, SpiTargetPeer, SwdTargetPeer, UartSource, program,
                               uart_decode, USB_DATA0, USB_DATA1, USB_IN, UsbLsPeer, usb_data,
                               usb_host_words, usb_pid, usb_token, ws2812_decode,
-                              LinBus, LinNode, MdioPhyPeer, I3cBus, I3cTarget, NorFlashPeer, SdCardPeer, SdNativeCard, lin_checksum, lin_pid,
+                              LinBus, LinNode, MdioPhyPeer, DaliBus, I2sCodec, RffeDevice, SentSensor, sent_crc, I3cBus, I3cTarget, NorFlashPeer, SdCardPeer, SdNativeCard, lin_checksum, lin_pid,
                               UsbHostPeer, UsbMcu, USB_DEVICE_DESC, USB_NAK, SmbusHost, SmbusTargetPeer, WiredAnd, smbus_pec,
                               CanRefNode, can_safe_events, can_safe_words, modbus_crc, modbus_wave, uart_8e1)
-from sw.tests import test_can_safe, test_i3c, test_lin, test_mdio, test_modbus, test_qspi_flash, test_qspi_read, test_sd, test_sd_native, test_smbus, test_usb_dev
+from sw.tests import test_can_safe, test_dali, test_i2s, test_i3c, test_rffe, test_sent, test_lin, test_mdio, test_modbus, test_qspi_flash, test_qspi_read, test_sd, test_sd_native, test_smbus, test_usb_dev
 from sw.tests.test_swd import CONNECT, decode_read, request
 from sw.tests.test_buffer import CRC5_POLYS, CRC_BANKS_RX, crc_banks
 from sw.tests.test_usb import rx_words
@@ -793,6 +793,110 @@ async def test_qspi(dut):
     m = flash.mem
     assert agent.drains[0] == [m[(0x012345 + i) % len(m)] for i in range(9)] + \
         [m[(0xFFFFFE + i) % len(m)] for i in range(3)]
+
+
+@cocotb.test()
+async def test_i2s_link(dut):
+    """Both I2S programs at once on their own codecs would share pins, so one after the other:
+    first the controller with 16-bit slots, then the target with 32-bit slots."""
+    q = test_i2s
+    for name, slotw, kw, ckw in (("i2s_ctrl.s", 1, {"LOW": 10, "HIGH": 9}, {}), ("i2s_tgt.s", 2, {}, {"half": 9.766})):
+        b = await make_board(dut, [program(name, SLOTW=slotw, **kw)])
+        await b.load_all()
+        tx, rx = q.samples(10, slotw), q.samples(60, slotw, 0x7F4A7C15)
+        c = b.add(I2sCodec(rx, 16 * slotw, **ckw))
+        await b.start()
+        agent = b.add(HostAgent(b.host))
+        agent.feed(0, q.words(tx, slotw))
+        agent.drain(0)
+        got = agent.drains[0]
+        await b.run(until=lambda: len(got) >= 14 * slotw, limit=60_000)
+        out = [(ch, q.value(x)) for ch, x in c.got if q.value(x)]
+        assert out == [(i & 1, s) for i, s in enumerate(tx)]
+        w = q.words(rx, slotw)
+        k = w.index(got[0])
+        assert k % (2 * slotw) == 0 and got[:14 * slotw] == w[k:k + 14 * slotw]
+
+
+@cocotb.test()
+async def test_rffe_ctrl(dut):
+    """RFFE: writes, reads, an extended long write, a missing device."""
+    q = test_rffe
+    b = await make_board(dut, [program("rffe_ctrl.s")])
+    b.pulls = {"uio0": 0}
+    await b.load_all()
+    d = b.add(RffeDevice(5))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, q.reg0(5, 0x2A) + q.rd(5, 0) + q.long_wr(5, 0x1234, [1, 0xFF, 0x80])
+               + q.long_rd(5, 0x1234, 4) + q.rd(9, 1))
+    agent.drain(0)
+    got = agent.drains[0]
+    await b.run(until=lambda: got.count(q.DONE) == 5, limit=60_000)
+    assert got == [q.DONE, 0x2A, q.DONE, q.DONE, 1, 0xFF, 0x80, (0x1237 * 7 + 3) & 0xFF, q.DONE, 0x100, q.DONE]
+    assert not d.errors
+
+
+@cocotb.test()
+async def test_dali_ctrl(dut):
+    """DALI with short bits: send twice, a reply, no reply, an event, a collision."""
+    q = test_dali
+    b = await make_board(dut, [program("dali_ctrl.s", TE=100, TIMEOUT=12_800)])
+    await b.load_all()
+    replies = iter([0xA5])
+
+    def gear(f):
+        r = next(replies, None) if f and f[:8] == [0, 0, 0, 0, 0, 0, 0, 1] else None
+        return [(1500, r)] if r is not None else None
+    bus = b.add(DaliBus(100, gear))
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.feed(0, q.msg(0xA100, flags=q.TWICE) + q.msg(0x01A0, flags=q.REPLY) + q.msg(0x01A1, flags=q.REPLY)
+               + q.msg(0xC13307, 24))
+    agent.drain(0)
+    got = agent.drains[0]
+    await b.run(until=lambda: len(got) >= 5, limit=100_000)
+    assert got[:5] == [q.SENT, 0xA5, 0xFF88, q.NONE, q.SENT]
+    assert bus.frames == [q.bits(0xA100, 16)] * 2 + [q.bits(0x01A0, 16), q.bits(0xA5, 8), q.bits(0x01A1, 16),
+                                                    q.bits(0xC13307, 24)][:len(bus.frames) - 2]
+    await b.run(5000)
+    bus.send(b.t + 10, q.bits(0x8311C7, 24))
+    await b.run(until=lambda: len(got) >= 9, limit=20_000)
+    assert got[5:] == [0x83, 0x11, 0xC7, 0xFF98]
+    await b.run(5000)
+    agent.feed(0, q.msg(0xFFFF))
+    await b.run(until=lambda: bus.level == 0, limit=5000)
+    bus.send(b.t + 500, q.bits(0, 16))
+    await b.run(until=lambda: len(got) >= 10, limit=20_000)
+    assert got[9] == q.FAULT
+
+
+@cocotb.test()
+async def test_sent_rx(dut):
+    """SENT: clock off by 7 %, pauses that look like a calibration pulse, a wrong CRC, a bad
+    pulse, then silence."""
+    q = test_sent
+    b = await make_board(dut, [program("sent_rx.s", TICK=60, PAUSE=1, TIMEOUT=64_000)])
+    await b.load_all()
+    s = SentSensor(64.3)
+    s.falls = [b.t + 2000.0]
+    d0 = [1, 15, 0, 8, 7, 3]
+    s.frame(9, d0, pause=40)
+    s.frame(2, d0, crc=sent_crc(d0) ^ 4, pause=40)
+    s.frame(3, [1, 20, 0, 8, 7, 3], crc=0, pause=40)
+    s.frame(4, d0, pause=40)
+    s.frame(5, d0, pause=40)
+    s.pulse(56)
+    b.add(s.wave())
+    await b.start()
+    agent = b.add(HostAgent(b.host))
+    agent.drain(0)
+    got = agent.drains[0]
+    await b.run(until=lambda: q.LOST in got, limit=230_000)
+    f = q.frames(got)
+    assert [x[1] for x in f] == [q.GOOD, q.CRC, q.PULSE, q.PULSE, q.GOOD, q.LOST]
+    assert f[0][0] == [9, *d0, sent_crc(d0)] and f[4][0] == [5, *d0, sent_crc(d0)]
+    assert all(abs(x[2] - 64.3) < 1.5 for x in f[:3] + f[4:5])
 
 
 @cocotb.test()

@@ -10,20 +10,20 @@ import subprocess
 
 import pytest
 
-from sw.tests import test_can_safe, test_lin, test_mdio, test_modbus, test_qspi_flash, test_sd, test_sd_native, test_smbus, test_usb_dev
-from sw.tests.harness import (NorFlashPeer, Board, CanRefNode, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
+from sw.tests import test_can_safe, test_dali, test_i2s, test_lin, test_mdio, test_modbus, test_qspi_flash, test_sd, test_sd_native, test_smbus, test_usb_dev
+from sw.tests.harness import (DaliBus, I2sCodec, NorFlashPeer, Board, CanRefNode, HostDrain, HostFeeder, LinBus, LinNode, MdioPhyPeer,
                               SmbusTargetPeer, lin_checksum, lin_pid, program, smbus_pec)
 
 CLI = os.environ.get("SIGROK_CLI") or shutil.which("sigrok-cli")
 pytestmark = pytest.mark.skipif(not CLI, reason="sigrok-cli not found")
 
 
-def decode(tmp_path, board, pins, decoders, show):
+def decode(tmp_path, board, pins, decoders, show, rate=60_000_000):
     """Annotation texts of the decoder `show`; pins become channels 0, 1, ..."""
     raw = tmp_path / "capture.bin"
     raw.write_bytes(bytes(sum(v << i for i, v in enumerate(vs))
                           for vs in zip(*(board.traces[p] for p in pins))))
-    out = subprocess.run([CLI, "-i", str(raw), "-I", f"binary:numchannels={len(pins)}:samplerate=60000000",
+    out = subprocess.run([CLI, "-i", str(raw), "-I", f"binary:numchannels={len(pins)}:samplerate={rate}",
                           "-P", decoders, "-A", show], capture_output=True, text=True, check=True).stdout
     return [ln.split(": ", 1)[1] for ln in out.splitlines() if ": " in ln]
 
@@ -211,3 +211,32 @@ def test_sd_native_commands(tmp_path):
     assert a.count("Transmission: host") == 11 and a.count("Transmission: card") == 10
     crc = [x for x in a if x.startswith("CRC: ")]
     assert crc[:2] == ["CRC: 0x4a", "CRC: 0x43"]      # the CRCs the SD specification prints
+
+
+def test_i2s_samples(tmp_path):
+    q = test_i2s
+    b = Board([program("i2s_ctrl.s", LOW=10, HIGH=10, SLOTW=2)])
+    tx = [x | 1 << 31 for x in q.samples(8, 2)]
+    c = b.add(I2sCodec([], 32))
+    b.sys.start()
+    b.record("uo0", "uo1", "uo2")
+    b.add(HostFeeder(0, q.words(tx, 2)))
+    b.run(until=lambda: len(c.got) >= 10, limit=100_000)
+    a = decode(tmp_path, b, ["uo0", "uo1", "uo2"], "i2s:sck=0:ws=1:sd=2", "i2s")
+    assert a[:8] == [f"{('Left', 'Right')[i & 1]} channel: {x:08x}" for i, x in enumerate(tx)]
+
+
+def test_dali_frames(tmp_path):
+    q = test_dali
+    b = Board([program("dali_ctrl.s", TE=250, TIMEOUT=32_000)])      # time scale 1:100
+    b.add(DaliBus(250, lambda f: [(3000, 0x5A)] if f and len(f) == 16 else None))
+    b.sys.start()
+    b.record("ui0")
+    d = b.add(HostDrain(0)).words
+    b.add(HostFeeder(0, q.msg(0x0790, flags=q.REPLY)))
+    b.run(until=lambda: len(d) >= 2, limit=100_000)
+    b.run(2000)
+    a = decode(tmp_path, b, ["ui0"], "dali:dali=0", "dali", rate=600_000)
+    a = [x for x in a if x not in "01"]
+    assert a[2:4] == ["Raw data: 07", "Raw data: 90"]
+    assert "Short address: 3" in a and "Command: 144 (Query Status)" in a and "Reply: 5A" in a

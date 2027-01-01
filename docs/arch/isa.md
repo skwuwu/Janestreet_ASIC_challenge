@@ -1012,6 +1012,10 @@ framing, and the host owns everything that is not time-critical.
 | SMBus controller (`smbus_ctrl.s`) | 122 | whole transactions with PEC and block length, SCL-low timeout, bus recovery, arbitration, bus-free wait | command tables, retries |
 | SMBus target (`smbus_tgt.s`) | 112 | address match, PEC check with NACK, length check, clock stretching, timeout | what each command means, answers within the timeout |
 | I3C controller, SDR (`i3c_ctrl.s`) | 127 | open-drain and push-pull phases, ENTDAA rounds, parity and T bits, in-band interrupts with payload, hot-join, retry after losing the header, bus recovery | CCCs, address table, when to assign |
+| I2S controller and target (`i2s_ctrl.s`, `i2s_tgt.s`) | 21, 25 | full duplex, 16 or 32-bit slots, channel order kept when words are missing or dropped | sample buffers |
+| RFFE controller (`rffe_ctrl.s`), also SPMI frames | 40 | sequence start, command and data frames, odd parity both ways, bus park | command codes, addresses, retries |
+| DALI controller (`dali_ctrl.s`) | 80 | 16 and 24-bit forward frames, send-twice, settling time, collision check, replies, events from other devices | command set, addressing, retries |
+| SENT receiver (`sent_rx.s`) | 66 | tick length measured on every frame, nibbles, CRC4, pause pulses, missing signal | sensor scaling, slow channel, message counters |
 | SWD host (`swd_host.s`) | 48 | request, turnaround, ACK (aborts on WAIT/FAULT), data and parity bits | parity, DP/AP transactions, retries on WAIT |
 | JTAG controller (`jtag_ctrl.s`) | 44 | TCK, TMS walks, scans with TDO capture, flow control by stopping TCK low | TAP state walk, IR/DR contents, chains |
 | CAN node with fault confinement (`can_safe.s`) | 255 | the five error checks, error and overload frames, TEC/REC, error passive, bus-off recovery, automatic retransmission, extended frames (receive) | frame contents; sending extended frames is not supported |
@@ -1045,6 +1049,16 @@ Limits that follow from this split, on purpose:
   shifts do not feed the CRC, so on four lines the host computes the four CRC16s.
 - **Serial flash** stops and stays stopped when a poll reaches its limit, so queued
   writes cannot hit a busy chip. WP# and HOLD# need pull-ups. No DDR, no octal.
+- **I2S** sample rates of the controller are whole numbers of 60 MHz cycles: 48.08 kHz
+  for 48 kHz, and no MCLK output. Use the target with a codec that makes the clocks for
+  an exact rate. BCLK up to 3.1 MHz. No TDM.
+- **RFFE** reads and writes at 5 MHz at most (the standard allows 26 and 52 MHz), from a
+  single controller, without interrupt sequences. **SPMI** shares only the frames:
+  there is no bus arbitration, no ACK bit (version 2) and no device request.
+- **DALI** is the controller side: no backward frames from the chip, no collision
+  recovery beyond the report, no bus power supply.
+- **SENT** receives one sensor. Whether it sends pause pulses must be set (`PAUSE`), and
+  the slow channel is left to the host. No SPC triggering.
 - **JTAG** has no adaptive clocking (RTCK).
 - **PS/2** is receive only: no host-to-device commands (keyboard LEDs, mouse enable).
 
